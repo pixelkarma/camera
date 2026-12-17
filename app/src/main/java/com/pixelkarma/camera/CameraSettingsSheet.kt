@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -52,7 +53,7 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
     val ready = camera.state == CameraState.READY
     Box(modifier) {
         FilledTonalButton(
-            onClick = {
+            onClick = withCameraTick {
                 tab = if (camera.mode.video || recording) SettingsTab.VIDEO else SettingsTab.PHOTO
                 expanded = true
             },
@@ -77,17 +78,9 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Camera settings", style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = { expanded = false }) { Text("Done") }
-            }
             PrimaryTabRow(selectedTabIndex = tab.ordinal) {
                 SettingsTab.entries.forEach { option ->
-                    Tab(selected = tab == option, onClick = { tab = option }, text = { Text(option.title) })
+                    Tab(selected = tab == option, onClick = withCameraTick { tab = option }, text = { Text(option.title) })
                 }
             }
             val scroll = remember(tab) { androidx.compose.foundation.ScrollState(0) }
@@ -110,6 +103,8 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
                         if (camera.hasFlash) {
                             SettingSwitch("Torch", camera.torch, ready || recording) { camera.toggleTorch() }
                         }
+                        SettingChoices("Timer", listOf(0, 3, 10), camera.timer, ready,
+                            { if (it == 0) "Off" else "${it}s" }, camera::chooseTimer)
                         if (camera.videoProfiles.isNotEmpty()) {
                             Text("Resolution and frame rate", style = MaterialTheme.typography.titleSmall)
                             Column(Modifier.selectableGroup()) {
@@ -118,7 +113,7 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
                                     Row(
                                         Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(
                                             selected = selected, enabled = ready, role = Role.RadioButton,
-                                            onClick = { camera.chooseVideoProfile(profile) },
+                                            onClick = withCameraTick { camera.chooseVideoProfile(profile) },
                                         ),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -135,7 +130,7 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
                         SettingSwitch("Level", camera.level, true) { camera.level = it }
                         TextButton(
                             enabled = ready && camera.focusAvailable,
-                            onClick = { expanded = false; camera.focusCenter() },
+                            onClick = withCameraTick { expanded = false; camera.focusCenter() },
                         ) { Text("Focus center") }
                     }
                 }
@@ -160,7 +155,7 @@ private fun <T> SettingChoices(
                 FilterChip(
                     selected = current == option,
                     enabled = enabled,
-                    onClick = { select(option) },
+                    onClick = withCameraTick { select(option) },
                     label = { Text(label(option)) },
                 )
             }
@@ -170,13 +165,14 @@ private fun <T> SettingChoices(
 
 @Composable
 private fun SettingSwitch(title: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    val view = LocalView.current
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, style = MaterialTheme.typography.titleSmall)
-        Switch(checked = checked, enabled = enabled, onCheckedChange = change,
+        Switch(checked = checked, enabled = enabled, onCheckedChange = { view.cameraTick(); change(it) },
             modifier = Modifier.semantics { contentDescription = title })
     }
 }

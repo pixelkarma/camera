@@ -26,6 +26,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.media.MediaActionSound
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -75,6 +77,8 @@ internal class CameraSession(
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val cameraWorker = Executors.newSingleThreadExecutor()
+    private val softwarePortrait = SoftwarePortrait(activity.assets)
+    private val shutterSound = lazy { MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) } }
     private val store = CaptureStore(activity.contentResolver)
     private var texture: TextureView? = null
     private var active = false
@@ -105,7 +109,7 @@ internal class CameraSession(
         private set
     var countdown by mutableIntStateOf(0)
         private set
-    var aspect by mutableStateOf(PhotoAspect.STANDARD)
+    var aspect by mutableStateOf(PhotoAspect.WIDE)
         private set
     var grid by mutableStateOf(false)
     var level by mutableStateOf(false)
@@ -130,7 +134,12 @@ internal class CameraSession(
     var videoProfile by mutableStateOf<VideoProfile?>(null)
         private set
     private var slowMotion: VideoProfile? = null
-    var supportedModes by mutableStateOf(listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.TIME_LAPSE))
+    var supportedModes by mutableStateOf(listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.PORTRAIT, CaptureMode.TIME_LAPSE))
+        private set
+    private val nativePortraitRejected = mutableSetOf<String>()
+    private var nativeExtensions by mutableStateOf(emptySet<CaptureMode>())
+    private val nativeExtension: Int? get() = mode.extension?.takeIf { mode in nativeExtensions }
+    var shutterPulse by mutableIntStateOf(0)
         private set
 
     private val panorama = Panorama(activity, handler, ::capturePhoto, ::captureOrientation,
@@ -140,8 +149,8 @@ internal class CameraSession(
     )
     val panoramaGuide: PanoramaGuide? get() = panorama.guide
     val panoramaActive: Boolean get() = panorama.active
-    val focusAvailable: Boolean get() = mode.extension == null && !panorama.active && highSpeed == null
-    val zoomAvailable: Boolean get() = mode.extension == null && mode != CaptureMode.PANORAMA && highSpeed == null
+    val focusAvailable: Boolean get() = nativeExtension == null && !panorama.active && highSpeed == null
+    val zoomAvailable: Boolean get() = nativeExtension == null && mode != CaptureMode.PANORAMA && highSpeed == null
     val previewAspect: Float get() = when {
         state == CameraState.RECORDING || state == CameraState.STARTING_VIDEO || mode.video ->
             (if (mode == CaptureMode.SLOW_MO) slowMotion else videoProfile)?.size
@@ -248,6 +257,7 @@ internal class CameraSession(
     fun resume() {
         if (active) return
         active = true
+        runCatching { shutterSound.value }.onFailure { Log.w(TAG, "Could not preload shutter sound", it) }
         reopen()
     }
 
@@ -280,12 +290,16 @@ internal class CameraSession(
     fun destroy() {
         destroyed = true
         pause()
+        if (shutterSound.isInitialized()) shutterSound.value.release()
         if (texture?.isAvailable != true) shutDownWorkers()
     }
 
     private fun shutDownWorkers() {
         if (cameraWorker.isShutdown) return
-        cameraWorker.execute { io.shutdown() }
+        cameraWorker.execute {
+            io.execute { softwarePortrait.close() }
+            io.shutdown()
+        }
         cameraWorker.shutdown()
     }
 
@@ -310,7 +324,7 @@ internal class CameraSession(
         }
         if (mode !in supportedModes) mode = CaptureMode.PHOTO
         if (state == CameraState.READY && next.deviceId == current?.deviceId &&
-            next.physicalId == current.physicalId && mode == previousMode && mode.extension == null &&
+            next.physicalId == current.physicalId && mode == previousMode && nativeExtension == null && extensionSession == null &&
             (!mode.video || previousProfile == videoProfile)
         ) {
             zoom = next.initialZoom
@@ -364,7 +378,9 @@ internal class CameraSession(
     }
 
     fun chooseTimer(seconds: Int) {
-        if (seconds in listOf(0, 3, 10)) timer = seconds
+        if (seconds !in listOf(0, 3, 10) || seconds == timer) return
+        cancelCountdown()
+        timer = seconds
     }
 
     fun setPhotoAspect(next: PhotoAspect) {
@@ -395,7 +411,7 @@ internal class CameraSession(
     }
 
     fun focusCenter() {
-        texture?.let { focusAt(it.width / 2f, it.height / 2f, lock = false) }
+        texture?.let { focusAt(it.width / 2f, it.height / 2f, lock = false, feedback = false) }
     }
 
     fun unlockFocus() {
@@ -417,25 +433,28 @@ internal class CameraSession(
             ?: videoProfiles.firstOrNull { it.size.height == 720 && it.fps == 30 }
             ?: videoProfiles.firstOrNull()
         slowMotion = current.slowMotionProfile()
+        nativeExtensions = if (Build.VERSION.SDK_INT >= 31 && current.physicalId == null && current.initialZoom == 1f) {
+            runCatching {
+                val info = manager.getCameraExtensionCharacteristics(current.deviceId)
+                listOf(CaptureMode.PORTRAIT, CaptureMode.NIGHT, CaptureMode.HDR).filter { candidate ->
+                    val extension = requireNotNull(candidate.extension)
+                    (candidate != CaptureMode.PORTRAIT || current.deviceId !in nativePortraitRejected) &&
+                        extension in info.supportedExtensions &&
+                        info.getExtensionSupportedSizes(extension, ImageFormat.JPEG).isNotEmpty() &&
+                        info.getExtensionSupportedSizes(extension, SurfaceTexture::class.java).isNotEmpty()
+                }.toSet()
+            }.getOrDefault(emptySet())
+        } else emptySet()
         supportedModes = buildList {
             add(CaptureMode.PHOTO)
+            add(CaptureMode.PORTRAIT)
             if (videoProfiles.isNotEmpty()) {
                 add(CaptureMode.VIDEO)
                 add(CaptureMode.TIME_LAPSE)
             }
             if (slowMotion != null) add(CaptureMode.SLOW_MO)
             if (!current.front && panorama.available) add(CaptureMode.PANORAMA)
-            if (Build.VERSION.SDK_INT >= 31 && current.physicalId == null && current.initialZoom == 1f) {
-                addAll(runCatching {
-                    val info = manager.getCameraExtensionCharacteristics(current.deviceId)
-                    listOf(CaptureMode.PORTRAIT, CaptureMode.NIGHT, CaptureMode.HDR).filter { candidate ->
-                        val extension = requireNotNull(candidate.extension)
-                        extension in info.supportedExtensions &&
-                            info.getExtensionSupportedSizes(extension, ImageFormat.JPEG).isNotEmpty() &&
-                            info.getExtensionSupportedSizes(extension, SurfaceTexture::class.java).isNotEmpty()
-                    }
-                }.getOrDefault(emptyList()))
-            }
+            addAll(nativeExtensions - CaptureMode.PORTRAIT)
         }
     }
 
@@ -449,7 +468,7 @@ internal class CameraSession(
         exposure = 0
     }
 
-    private fun focusAt(x: Float, y: Float, lock: Boolean) {
+    private fun focusAt(x: Float, y: Float, lock: Boolean, feedback: Boolean = true) {
         val current = lens ?: return
         val view = texture ?: return
         val builder = repeating ?: return
@@ -470,6 +489,7 @@ internal class CameraSession(
         val area = previewMeteringArea(
             horizontal, vertical, current.front, current.sensorOrientation, crop, size.width.toFloat() / size.height,
         )
+        if (feedback) view.cameraTick()
         val autofocus = supportsTapFocus(current)
         clearFocusAttempt()
         meteringRegion = MeteringRectangle(area.left, area.top, area.width, area.height, MeteringRectangle.METERING_WEIGHT_MAX)
@@ -618,12 +638,14 @@ internal class CameraSession(
             cancelCountdown()
             return
         }
-        if (mode == CaptureMode.PANORAMA) {
-            panorama.start()
-            return
+        afterTimer {
+            if (mode == CaptureMode.PANORAMA) panorama.start() else capturePhoto()
         }
+    }
+
+    private fun afterTimer(capture: () -> Unit) {
         if (timer == 0) {
-            capturePhoto()
+            capture()
             return
         }
         countdown = timer
@@ -632,7 +654,7 @@ internal class CameraSession(
                 countdown--
                 if (countdown == 0) {
                     countdownTask = null
-                    capturePhoto()
+                    capture()
                 } else handler.postDelayed(this, 1_000)
             }
         }
@@ -679,7 +701,7 @@ internal class CameraSession(
             }
         }
         photoTimeout = timeout
-        handler.postDelayed(timeout, if (mode.extension != null) 20_000 else 8_000)
+        handler.postDelayed(timeout, if (nativeExtension != null) 20_000 else 8_000)
     }
 
     private fun clearPhoto() {
@@ -738,7 +760,7 @@ internal class CameraSession(
     @RequiresApi(31)
     private fun configureExtension(device: CameraDevice) {
         val current = lens ?: return
-        val kind = requireNotNull(mode.extension)
+        val kind = requireNotNull(nativeExtension)
         val info = manager.getCameraExtensionCharacteristics(current.deviceId)
         val jpeg = requireNotNull(info.getExtensionSupportedSizes(kind, ImageFormat.JPEG).maxByOrNull(Size::area))
         val size = choosePreviewSize(info.getExtensionSupportedSizes(kind, SurfaceTexture::class.java).toTypedArray(), jpeg)
@@ -748,9 +770,11 @@ internal class CameraSession(
         val surface = createPreviewSurface(size)
         val token = generation
         val executor = activity.mainExecutor
-        fun openFailed(error: Exception) {
-            closeStreams()
-            fail("This camera mode couldn’t start on the selected lens.", error)
+        fun openFailed(error: Exception? = null) {
+            if (!fallBackToSoftwarePortrait(error)) {
+                closeStreams()
+                fail("This camera mode couldn’t start on the selected lens.", error)
+            }
         }
         val callback = object : CameraExtensionSession.StateCallback() {
             override fun onConfigured(configured: CameraExtensionSession) {
@@ -769,10 +793,7 @@ internal class CameraSession(
             }
             override fun onConfigureFailed(configured: CameraExtensionSession) {
                 closeOnWorker(configured::close)
-                if (token == generation) {
-                    closeStreams()
-                    fail("This camera mode couldn’t start on the selected lens.")
-                }
+                if (token == generation) openFailed()
             }
         }
         val configuration = ExtensionSessionConfiguration(
@@ -787,14 +808,18 @@ internal class CameraSession(
         val device = camera ?: return
         val output = reader ?: return
         val current = lens ?: return
-        val extension = mode.extension ?: return
+        val extension = nativeExtension ?: return
         val token = generation
         beginPhoto(captureOrientation())
         fun failed(error: Exception? = null) {
             if (token != generation || state != CameraState.TAKING_PHOTO) return
             clearPhoto()
-            state = CameraState.READY
-            report("Couldn’t take the photo.", error)
+            if (fallBackToSoftwarePortrait(error)) {
+                report("Portrait switched to software. Tap the shutter again.")
+            } else {
+                state = CameraState.READY
+                report("Couldn’t take the photo.", error)
+            }
         }
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
@@ -803,6 +828,9 @@ internal class CameraSession(
                 manager.getCameraExtensionCharacteristics(current.deviceId).getAvailableCaptureRequestKeys(extension)
             ) builder.set(CaptureRequest.JPEG_ORIENTATION, 0)
             target.capture(builder.build(), activity.mainExecutor, object : CameraExtensionSession.ExtensionCaptureCallback() {
+                override fun onCaptureStarted(session: CameraExtensionSession, request: CaptureRequest, timestamp: Long) {
+                    if (token == generation) playShutterFeedback()
+                }
                 override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) = failed()
                 override fun onCaptureSequenceAborted(session: CameraExtensionSession, sequenceId: Int) = failed()
             })
@@ -825,6 +853,14 @@ internal class CameraSession(
                 ) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
             }.build()
             captureSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
+                ) {
+                    if (session == this@CameraSession.session &&
+                        (mode != CaptureMode.PANORAMA || panoramaGuide?.captured == 0)
+                    ) playShutterFeedback()
+                }
+
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
@@ -851,6 +887,16 @@ internal class CameraSession(
         }
     }
 
+    private fun playShutterFeedback() {
+        if (destroyed || state != CameraState.TAKING_PHOTO) return
+        shutterPulse++
+        texture?.performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.LONG_PRESS,
+        )
+        runCatching { shutterSound.value.play(MediaActionSound.SHUTTER_CLICK) }
+            .onFailure { Log.w(TAG, "Could not play shutter sound", it) }
+    }
+
     private fun photoFailed(captureSession: CameraCaptureSession) {
         if (captureSession != session || state != CameraState.TAKING_PHOTO) return
         clearPhoto()
@@ -860,8 +906,16 @@ internal class CameraSession(
     }
 
     fun startVideo(withAudio: Boolean) {
-        if (state != CameraState.READY || (!mode.video && mode != CaptureMode.PHOTO)) return
-        cancelCountdown()
+        if (state != CameraState.READY || (!mode.video && (mode != CaptureMode.PHOTO || timer != 0))) return
+        if (countdown > 0) {
+            cancelCountdown()
+            return
+        }
+        afterTimer { recordVideo(withAudio) }
+    }
+
+    private fun recordVideo(withAudio: Boolean) {
+        if (state != CameraState.READY) return
         val profile = if (mode == CaptureMode.SLOW_MO) slowMotion else videoProfile
         val speed = mode == CaptureMode.SLOW_MO
         val lapse = mode == CaptureMode.TIME_LAPSE
@@ -1050,7 +1104,7 @@ internal class CameraSession(
         state = CameraState.LOADING
         try {
             val map = requireNotNull(current.characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP])
-            if (Build.VERSION.SDK_INT >= 31 && mode.extension != null) {
+            if (Build.VERSION.SDK_INT >= 31 && nativeExtension != null) {
                 configureExtension(device)
                 return
             }
@@ -1077,9 +1131,20 @@ internal class CameraSession(
                 state = CameraState.READY
             }
         } catch (error: Exception) {
-            closeStreams()
-            fail("Couldn’t prepare the camera preview.", error)
+            if (!fallBackToSoftwarePortrait(error)) {
+                closeStreams()
+                fail("Couldn’t prepare the camera preview.", error)
+            }
         }
+    }
+
+    private fun fallBackToSoftwarePortrait(error: Exception?): Boolean {
+        if (mode != CaptureMode.PORTRAIT || nativeExtension == null) return false
+        if (error != null) Log.w(TAG, "Native Portrait was unavailable", error)
+        lens?.deviceId?.let { nativePortraitRejected.add(it) }
+        nativeExtensions = nativeExtensions - CaptureMode.PORTRAIT
+        configurePreview()
+        return true
     }
 
     private fun configure(
@@ -1244,10 +1309,22 @@ internal class CameraSession(
             return
         }
         val selectedAspect = aspect
+        val blurPortrait = mode == CaptureMode.PORTRAIT && extensionSession == null
         io.execute {
-            runCatching { store.savePhoto(cropPhoto(jpeg, selectedAspect), orientation) }
-                .onSuccess { capture -> handler.post { didSave(capture) } }
-                .onFailure { error -> handler.post { report("Couldn’t save the photo.", error) } }
+            runCatching {
+                val framed = cropPhoto(jpeg, selectedAspect)
+                val portrait = if (blurPortrait) runCatching { softwarePortrait.render(framed, orientation) } else null
+                val saved = store.savePhoto(portrait?.getOrNull() ?: framed, orientation)
+                handler.post {
+                    didSave(saved)
+                    if (portrait != null && portrait.getOrNull() == null) {
+                        val error = portrait.exceptionOrNull()
+                        val text = if (error == null) "No clear person detected. Saved a regular photo."
+                            else "Portrait blur was unavailable. Saved a regular photo."
+                        report(text, error)
+                    }
+                }
+            }.onFailure { error -> handler.post { report("Couldn’t save the photo.", error) } }
         }
     }
 

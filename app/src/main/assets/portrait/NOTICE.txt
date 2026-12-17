@@ -1,0 +1,11 @@
+MediaPipe Selfie Segmenter (Square 256 × 256)
+Copyright Google LLC
+Authors: Tingbo Hou, Siargy Pisarchyk, and Karthik Raveendran.
+Distributed under the Apache License, Version 2.0.
+
+Upstream: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite
+Mirror: https://huggingface.co/litert-community/MediaPipe-ImageSegmenter-Selfie-Square
+SHA-256: 191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b
+
+LiteRT (TensorFlow Lite) Copyright The TensorFlow Authors.
+See LICENSE-LiteRT.txt for the runtime and dependent-library notices.

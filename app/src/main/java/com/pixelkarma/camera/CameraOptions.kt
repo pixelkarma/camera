@@ -2,9 +2,12 @@ package com.pixelkarma.camera
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaCodecList
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Range
 import android.util.Size
 import java.io.ByteArrayOutputStream
@@ -58,25 +61,29 @@ internal fun Lens.slowMotionProfile(): VideoProfile? {
         .firstOrNull()
 }
 
+@Suppress("DEPRECATION")
 internal fun cropPhoto(jpeg: ByteArray, aspect: PhotoAspect): ByteArray {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
     require(bounds.outWidth > 0 && bounds.outHeight > 0)
     val target = if (bounds.outWidth >= bounds.outHeight) aspect.ratio else 1f / aspect.ratio
     if (abs(bounds.outWidth.toFloat() / bounds.outHeight - target) < 0.005f) return jpeg
-    val image = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
+    val width = minOf(bounds.outWidth, (bounds.outHeight * target).roundToInt())
+    val height = minOf(bounds.outHeight, (bounds.outWidth / target).roundToInt())
+    val left = (bounds.outWidth - width) / 2
+    val top = (bounds.outHeight - height) / 2
+    val decoder = if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size)
+        else BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.size, false)
     try {
-        val width = minOf(image.width, (image.height * target).roundToInt())
-        val height = minOf(image.height, (image.width / target).roundToInt())
-        val cropped = Bitmap.createBitmap(image, (image.width - width) / 2, (image.height - height) / 2, width, height)
+        val cropped = requireNotNull(decoder.decodeRegion(Rect(left, top, left + width, top + height), null))
         try {
             return ByteArrayOutputStream().also {
                 check(cropped.compress(Bitmap.CompressFormat.JPEG, 96, it))
             }.toByteArray()
         } finally {
-            if (cropped !== image) cropped.recycle()
+            cropped.recycle()
         }
     } finally {
-        image.recycle()
+        decoder.recycle()
     }
 }

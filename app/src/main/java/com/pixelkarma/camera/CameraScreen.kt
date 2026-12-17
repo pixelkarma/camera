@@ -3,6 +3,7 @@ package com.pixelkarma.camera
 import android.os.SystemClock
 import android.util.Size
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -62,6 +63,7 @@ import androidx.compose.ui.geometry.Size as DrawSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -69,9 +71,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -120,7 +124,7 @@ internal fun PermissionScreen(rotation: Float, allowCamera: () -> Unit) {
         ) {
             Text("PkCamera", style = MaterialTheme.typography.headlineMedium)
             Text("Allow camera access to take photos and videos.", textAlign = TextAlign.Center)
-            Button(onClick = allowCamera, modifier = Modifier.rotate(rotation)) { Text("Allow camera access") }
+            Button(onClick = withCameraTick(allowCamera), modifier = Modifier.rotate(rotation)) { Text("Allow camera access") }
         }
     }
 }
@@ -141,6 +145,14 @@ internal fun CameraScreen(
     val windowHeight = LocalWindowInfo.current.containerSize.height
     val compact = with(LocalDensity.current) { windowHeight.toDp() < 480.dp }
     val message = camera.message
+    val view = LocalView.current
+    val shutterLight = remember { Animatable(0f) }
+    LaunchedEffect(camera.shutterPulse) {
+        if (camera.shutterPulse != 0) {
+            shutterLight.snapTo(0.17f)
+            shutterLight.animateTo(0f, tween(durationMillis = 170))
+        }
+    }
     var showCaptures by remember { mutableStateOf(false) }
     if (showCaptures) {
         DisposableEffect(camera) {
@@ -159,6 +171,7 @@ internal fun CameraScreen(
 
     Box(Modifier.fillMaxSize().background(Background)) {
         AndroidView(factory = { camera.previewView() }, modifier = Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = shutterLight.value }.background(Color.White))
         ViewfinderGuides(camera, tilt, levelMovementAt)
         if (focus != null && camera.focusAvailable && (ready || showPhotoControls)) FocusControls(camera, rotation)
         Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)) {
@@ -177,7 +190,7 @@ internal fun CameraScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text("Camera unavailable")
-                    FilledTonalButton(onClick = camera::retry, modifier = Modifier.rotate(rotation)) { Text("Retry") }
+                    FilledTonalButton(onClick = withCameraTick(camera::retry), modifier = Modifier.rotate(rotation)) { Text("Retry") }
                 }
             }
             val processingPhoto = takingPhoto &&
@@ -195,7 +208,7 @@ internal fun CameraScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (message != null) {
-                    Snackbar(action = { TextButton(onClick = camera::dismissMessage) { Text("Dismiss", Modifier.rotate(rotation)) } }) {
+                    Snackbar(action = { TextButton(onClick = withCameraTick(camera::dismissMessage)) { Text("Dismiss", Modifier.rotate(rotation)) } }) {
                         Text(message)
                     }
                 }
@@ -221,9 +234,15 @@ internal fun CameraScreen(
                             keepAppearance = showPhotoControls,
                             recording = recording,
                             cancelPanorama = camera.panoramaActive,
+                            timerSeconds = camera.timer,
+                            rotation = rotation,
                             onTap = {
+                                if (recording || camera.mode.video || camera.panoramaActive || camera.timer > 0) {
+                                    view.cameraTick()
+                                }
                                 when {
                                     recording -> camera.stopVideo()
+                                    camera.countdown > 0 -> camera.cancelCountdown()
                                     camera.mode.video -> startVideo()
                                     else -> camera.takePhoto()
                                 }
@@ -253,7 +272,7 @@ private fun LensControl(camera: CameraSession, enabled: Boolean, rotation: Float
     if (camera.lenses.size < 2) return
     Box(modifier) {
         FilledTonalButton(
-            onClick = { expanded = true }, enabled = enabled,
+            onClick = withCameraTick { expanded = true }, enabled = enabled,
             colors = viewfinderButtonColors(camera),
             modifier = Modifier.rotate(rotation).semantics { contentDescription = "Select camera" },
             contentPadding = PaddingValues(horizontal = 12.dp),
@@ -274,7 +293,7 @@ private fun LensControl(camera: CameraSession, enabled: Boolean, rotation: Float
 private fun ModeControl(camera: CameraSession, enabled: Boolean, rotation: Float, modifier: Modifier) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier) {
-        FilledTonalButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.rotate(rotation)
+        FilledTonalButton(onClick = withCameraTick { expanded = true }, enabled = enabled, modifier = Modifier.rotate(rotation)
             .semantics { contentDescription = "Capture mode" }, contentPadding = PaddingValues(horizontal = 12.dp),
             colors = viewfinderButtonColors(camera)) {
             Text(camera.mode.label, maxLines = 1)
@@ -313,7 +332,7 @@ private fun ControlMenuItem(
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
             }
         },
-        onClick = action,
+        onClick = withCameraTick(action),
     )
 }
 
@@ -430,6 +449,7 @@ private fun FocusControls(camera: CameraSession, rotation: Float) {
     val vertical = with(density) { (size.height * focus.y).toDp() + 27.dp }
         .coerceIn(68.dp, with(density) { size.height.toDp() }.minus(290.dp).coerceAtLeast(68.dp))
     val range = camera.exposureRange
+    val view = LocalView.current
     val status = when (camera.tapFocusStatus) {
         TapFocusStatus.EXPOSURE -> "Exposure only"
         TapFocusStatus.SEARCHING -> "Focusing"
@@ -447,13 +467,19 @@ private fun FocusControls(camera: CameraSession, rotation: Float) {
             if (range != null && range.lower != range.upper) {
                 Slider(
                     value = camera.exposure.toFloat(),
-                    onValueChange = { camera.adjustExposure(it.roundToInt()) },
+                    onValueChange = { value ->
+                        val step = value.roundToInt()
+                        if (camera.state == CameraState.READY && step != camera.exposure) {
+                            view.cameraTick()
+                            camera.adjustExposure(step)
+                        }
+                    },
                     valueRange = range.lower.toFloat()..range.upper.toFloat(),
                     modifier = Modifier.width(128.dp).semantics { contentDescription = "Exposure compensation" },
                 )
             }
             if (camera.focusLocked) {
-                TextButton(onClick = camera::unlockFocus, modifier = Modifier.rotate(rotation)) { Text("Unlock") }
+                TextButton(onClick = withCameraTick(camera::unlockFocus), modifier = Modifier.rotate(rotation)) { Text("Unlock") }
             }
         }
     }
@@ -466,6 +492,8 @@ private fun Shutter(
     keepAppearance: Boolean,
     recording: Boolean,
     cancelPanorama: Boolean,
+    timerSeconds: Int,
+    rotation: Float,
     onTap: () -> Unit,
     onHold: () -> Unit,
     compact: Boolean,
@@ -476,6 +504,8 @@ private fun Shutter(
         mode.video -> "Start recording"
         else -> "Take photo"
     }
+    val showTimer = timerSeconds > 0 && !recording && !cancelPanorama
+    val description = if (showTimer) "$label, $timerSeconds-second timer" else label
     val ring by animateColorAsState(
         if (recording || mode.video) RecordingRed else Color.White,
         label = "Shutter ring",
@@ -487,14 +517,14 @@ private fun Shutter(
             .clip(CircleShape)
             .background(Control)
             .border(3.dp, ring.copy(alpha = opacity), CircleShape)
-            .semantics { contentDescription = label }
+            .semantics { contentDescription = description }
             .combinedClickable(
                 enabled = enabled,
                 role = Role.Button,
                 onClickLabel = label,
                 onClick = onTap,
                 onLongClickLabel = "Start recording",
-                onLongClick = onHold.takeIf { !recording && mode == CaptureMode.PHOTO },
+                onLongClick = onHold.takeIf { !recording && mode == CaptureMode.PHOTO && timerSeconds == 0 },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -505,12 +535,17 @@ private fun Shutter(
                     if (recording || cancelPanorama) RoundedCornerShape(6.dp) else CircleShape,
                 ),
         )
+        if (showTimer) {
+            Text("${timerSeconds}s", color = Color(0xFF414147), fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.rotate(rotation).clearAndSetSemantics {})
+        }
     }
 }
 
 @Composable
 private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float) {
     val presets = camera.zoomPresets()
+    val view = LocalView.current
     val slots = if (compact) presets else presets.asReversed()
     val zoom = camera.zoom
     val active = slots.indices.minBy { abs(slots[it] - zoom) }
@@ -524,6 +559,7 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
         val next = if (direction > 0) presets.firstOrNull { it > camera.zoom + 0.015f }
             else presets.lastOrNull { it < camera.zoom - 0.015f }
         if (next == null) return false
+        view.cameraTick()
         camera.updateZoom(next)
         return true
     }
@@ -583,7 +619,7 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
 @Composable
 private fun ZoomPreset(label: String, selected: Boolean, rotation: Float, action: () -> Unit) {
     TextButton(
-        onClick = action,
+        onClick = withCameraTick(action),
         modifier = Modifier.size(48.dp, 44.dp).semantics { this.selected = selected },
         contentPadding = PaddingValues(0.dp),
     ) {
@@ -634,7 +670,7 @@ private fun CaptureThumbnail(capture: SavedCapture?, enabled: Boolean, open: () 
             .combinedClickable(
                 enabled = enabled && capture != null,
                 role = Role.Button,
-                onClick = open,
+                onClick = withCameraTick(open),
                 onClickLabel = "Open session gallery",
             ).semantics { contentDescription = if (capture == null) "No captures this session" else "Session gallery" },
         contentAlignment = Alignment.Center,

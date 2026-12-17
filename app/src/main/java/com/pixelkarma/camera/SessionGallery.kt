@@ -23,7 +23,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -43,7 +42,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -54,20 +52,10 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
     val pager = rememberPagerState(initialPage = (captures.size - 1).coerceAtLeast(0)) { captures.size }
     val current = captures.getOrNull(pager.settledPage)
     val scope = rememberCoroutineScope()
-    var slideshow by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<SavedCapture?>(null) }
     var deleting by remember { mutableStateOf(false) }
     var deleteFailed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(slideshow, captures.size) {
-        while (slideshow && captures.size > 1) {
-            delay(3_000)
-            if (!pager.isScrollInProgress) {
-                val next = (pager.settledPage + 1) % captures.size
-                if (next == 0) pager.scrollToPage(0) else pager.animateScrollToPage(next)
-            }
-        }
-    }
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -78,15 +66,12 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onClose) { Text("Done") }
+                TextButton(onClick = withCameraTick(onClose)) { Text("Done") }
                 Text(if (current == null) "This session" else "${pager.settledPage + 1} / ${captures.size}",
                     style = MaterialTheme.typography.titleSmall, color = Color.White)
                 TextButton(
                     enabled = current != null && !deleting && !pager.isScrollInProgress,
-                    onClick = {
-                        slideshow = false
-                        deleteTarget = current
-                    },
+                    onClick = withCameraTick { deleteTarget = current },
                 ) { Text("Delete", color = if (current != null && !deleting) MaterialTheme.colorScheme.error else Color.Gray) }
             }
             if (captures.isEmpty()) {
@@ -99,8 +84,7 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     key = { captures[it].uri },
                 ) { page ->
-                    CapturePage(captures[page], page == pager.settledPage && !pager.isScrollInProgress,
-                        onVideoPlay = { slideshow = false })
+                    CapturePage(captures[page], page == pager.settledPage && !pager.isScrollInProgress)
                 }
             }
             if (captures.size > 1) {
@@ -111,18 +95,13 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
                 ) {
                     TextButton(
                         enabled = pager.settledPage > 0 && !pager.isScrollInProgress,
-                        onClick = {
-                            slideshow = false
+                        onClick = withCameraTick {
                             scope.launch { pager.animateScrollToPage(pager.settledPage - 1) }
                         },
                     ) { Text("Previous") }
-                    TextButton(onClick = { slideshow = !slideshow }) {
-                        Text(if (slideshow) "Pause slideshow" else "Play slideshow")
-                    }
                     TextButton(
                         enabled = pager.settledPage < captures.lastIndex && !pager.isScrollInProgress,
-                        onClick = {
-                            slideshow = false
+                        onClick = withCameraTick {
                             scope.launch { pager.animateScrollToPage(pager.settledPage + 1) }
                         },
                     ) { Text("Next") }
@@ -138,7 +117,7 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
             title = { Text("Delete $type?") },
             text = { Text("This removes it from this session and from your phone’s gallery.") },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(onClick = withCameraTick {
                     deleteTarget = null
                     deleting = true
                     camera.deleteCapture(target) { success ->
@@ -147,20 +126,20 @@ internal fun SessionGallery(camera: CameraSession, onClose: () -> Unit) {
                     }
                 }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = withCameraTick { deleteTarget = null }) { Text("Cancel") } },
         )
     }
     if (deleteFailed) {
         AlertDialog(
             onDismissRequest = { deleteFailed = false },
             title = { Text("Couldn’t delete the capture") },
-            confirmButton = { TextButton(onClick = { deleteFailed = false }) { Text("OK") } },
+            confirmButton = { TextButton(onClick = withCameraTick { deleteFailed = false }) { Text("OK") } },
         )
     }
 }
 
 @Composable
-private fun CapturePage(capture: SavedCapture, current: Boolean, onVideoPlay: () -> Unit) {
+private fun CapturePage(capture: SavedCapture, current: Boolean) {
     val video = capture.mimeType.startsWith("video/")
     var play by remember(capture, current) { mutableStateOf(false) }
     var playbackFailed by remember(capture) { mutableStateOf(false) }
@@ -212,7 +191,7 @@ private fun CapturePage(capture: SavedCapture, current: Boolean, onVideoPlay: ()
             }
         }
         if (video) {
-            FilledTonalButton(onClick = { playbackFailed = false; onVideoPlay(); play = true }) {
+            FilledTonalButton(onClick = withCameraTick { playbackFailed = false; play = true }) {
                 Text(if (playbackFailed) "Retry video" else "Play video")
             }
         }
