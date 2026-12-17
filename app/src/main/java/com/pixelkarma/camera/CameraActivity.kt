@@ -1,14 +1,12 @@
 package com.pixelkarma.camera
 
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.OrientationEventListener
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -21,7 +19,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
-import androidx.core.net.toUri
 
 class CameraActivity : ComponentActivity() {
     private lateinit var camera: CameraSession
@@ -60,23 +57,13 @@ class CameraActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
-        val lastCapture = settings.getString("last_uri", null)?.let { uri ->
-            settings.getString("last_type", null)?.let { type ->
-                SavedCapture(uri.toUri(), type)
-            }
-        }
-        camera = CameraSession(this, lastCapture, { deviceOrientation }) { capture ->
-            settings.edit {
-                putString("last_uri", capture.uri.toString())
-                putString("last_type", capture.mimeType)
-            }
-        }
+        camera = CameraSession(this) { deviceOrientation }
         permitted = hasPermission(Manifest.permission.CAMERA)
         setContent {
             LaunchedEffect(camera.state) { startPendingRecording() }
             PkCameraTheme {
                 if (permitted) {
-                    CameraScreen(camera, -deviceOrientation.toFloat(), if (camera.level) levelTilt else 0f, ::requestVideo, ::openCapture)
+                    CameraScreen(camera, -deviceOrientation.toFloat(), if (camera.level) levelTilt else 0f, ::requestVideo)
                 } else {
                     PermissionScreen(-deviceOrientation.toFloat(), ::requestCamera)
                 }
@@ -137,14 +124,4 @@ class CameraActivity : ComponentActivity() {
     private fun hasPermission(permission: String): Boolean =
         checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    private fun openCapture(capture: SavedCapture) {
-        try {
-            startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(capture.uri, capture.mimeType)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
-        } catch (_: ActivityNotFoundException) {
-            Toast.makeText(this, "Open your gallery to view captures.", Toast.LENGTH_SHORT).show()
-        }
-    }
 }

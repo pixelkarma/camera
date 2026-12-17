@@ -68,9 +68,7 @@ internal enum class CameraState { LOADING, READY, TAKING_PHOTO, STARTING_VIDEO, 
 
 internal class CameraSession(
     private val activity: Activity,
-    initialCapture: SavedCapture?,
     private val deviceOrientation: () -> Int,
-    private val onCaptureSaved: (SavedCapture) -> Unit,
 ) : TextureView.SurfaceTextureListener {
     private val manager = activity.getSystemService(CameraManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
@@ -78,6 +76,7 @@ internal class CameraSession(
     private val store = CaptureStore(activity.contentResolver)
     private var texture: TextureView? = null
     private var active = false
+    private var reviewing = false
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var preview: Surface? = null
@@ -123,9 +122,10 @@ internal class CameraSession(
 
     private val panorama = Panorama(activity, handler, ::capturePhoto, ::captureOrientation,
         ::savePanorama,
+        ::refreshRepeating,
         ::reportPanoramaFailure,
     )
-    val panoramaGuidance: String? get() = panorama.guidance
+    val panoramaGuide: PanoramaGuide? get() = panorama.guide
     val panoramaActive: Boolean get() = panorama.active
     val focusAvailable: Boolean get() = mode.extension == null && !panorama.active && highSpeed == null
     val zoomAvailable: Boolean get() = mode.extension == null && mode != CaptureMode.PANORAMA && highSpeed == null
@@ -141,11 +141,18 @@ internal class CameraSession(
         report(text)
     }
 
-    private fun savePanorama(frames: List<ByteArray>, orientation: Int, reverse: Boolean) {
+    private fun savePanorama(frames: List<PanoramaFrame>, orientation: Int, reverse: Boolean) {
         val token = generation
+        val current = lens ?: return
+        val focal = current.characteristics[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.firstOrNull()
+        val sensor = current.characteristics[CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE]
+        val frameWidth = sensor?.let { if (orientation % 180 == 0) it.width else it.height }
+        val focalRatio = if (focal != null && frameWidth != null && frameWidth > 0f) {
+            (focal * current.initialZoom / frameWidth).coerceIn(0.45f, 2.5f)
+        } else 0.95f
         state = CameraState.TAKING_PHOTO
         io.execute {
-            val result = runCatching { store.savePhoto(stitchPanorama(frames, orientation, reverse), orientation) }
+            val result = runCatching { store.savePhoto(stitchPanorama(frames, orientation, reverse, focalRatio), orientation) }
             handler.post {
                 if (generation == token) state = CameraState.READY
                 result.onSuccess(::didSave).onFailure { error ->
@@ -171,8 +178,9 @@ internal class CameraSession(
         private set
     var message by mutableStateOf<String?>(null)
         private set
-    var lastCapture by mutableStateOf(initialCapture)
+    var sessionCaptures by mutableStateOf(emptyList<SavedCapture>())
         private set
+    val lastCapture: SavedCapture? get() = sessionCaptures.lastOrNull()
     var recordingStart by mutableLongStateOf(0L)
         private set
 
@@ -232,6 +240,27 @@ internal class CameraSession(
     fun pause() {
         active = false
         closeDevice()
+    }
+
+    fun setReviewingCaptures(open: Boolean) {
+        if (reviewing == open) return
+        reviewing = open
+        if (open) closeDevice() else reopen()
+    }
+
+    fun deleteCapture(capture: SavedCapture, completed: (Boolean) -> Unit) {
+        if (capture !in sessionCaptures) {
+            completed(true)
+            return
+        }
+        io.execute {
+            val result = runCatching { store.discard(capture) }
+            handler.post {
+                result.onSuccess { sessionCaptures = sessionCaptures - capture }
+                    .onFailure { Log.w(TAG, "Could not delete saved capture", it) }
+                completed(result.isSuccess)
+            }
+        }
     }
 
     fun destroy() {
@@ -318,10 +347,12 @@ internal class CameraSession(
     }
 
     fun setPhotoAspect(next: PhotoAspect) {
-        if (state != CameraState.READY || mode.video || panorama.active || aspect == next) return
+        if (state != CameraState.READY || panorama.active || aspect == next) return
         aspect = next
-        resetFocus()
-        configurePreview()
+        if (!mode.video && mode != CaptureMode.PANORAMA) {
+            resetFocus()
+            configurePreview()
+        }
     }
 
     fun chooseVideoProfile(next: VideoProfile) {
@@ -815,7 +846,7 @@ internal class CameraSession(
 
     @SuppressLint("MissingPermission")
     private fun reopen() {
-        if (!active || texture?.isAvailable != true) return
+        if (!active || reviewing || texture?.isAvailable != true) return
         closeDevice()
         state = CameraState.LOADING
         try {
@@ -988,7 +1019,10 @@ internal class CameraSession(
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, region?.let { arrayOf(it) })
         }
         if (current.characteristics[CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE] == true) {
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, focusLocked)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, focusLocked || panorama.active)
+        }
+        if (current.characteristics[CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE] == true) {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, panorama.active)
         }
         if (exposureRange?.let { it.lower != it.upper } == true) {
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposure)
@@ -1049,8 +1083,7 @@ internal class CameraSession(
     }
 
     private fun didSave(capture: SavedCapture) {
-        lastCapture = capture
-        onCaptureSaved(capture)
+        sessionCaptures = sessionCaptures + capture
     }
 
     private fun captureOrientation(): Int {

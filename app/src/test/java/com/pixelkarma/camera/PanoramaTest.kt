@@ -19,6 +19,13 @@ class PanoramaTest {
         val second = IntArray(width * height) { index -> world[index / width + dy][index % width + dx] + 18 }
 
         assertEquals(dx to dy, findPanoramaOffset(first, second, width, height))
+        assertEquals(dx to dy, findPanoramaOffset(first, second, width, height, expectedShift = 44f))
+    }
+
+    @Test
+    fun sweepDirectionStaysContinuousAcrossTheHeadingBoundary() {
+        assertEquals(5f, panoramaAngleDifference(-177f, 178f), 0f)
+        assertEquals(-5f, panoramaAngleDifference(178f, -177f), 0f)
     }
 
     @Test
