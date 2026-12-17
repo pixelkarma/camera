@@ -57,6 +57,7 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
                 expanded = true
             },
             enabled = (ready && !camera.panoramaActive) || recording,
+            colors = viewfinderButtonColors(camera),
             modifier = Modifier.size(52.dp).semantics { contentDescription = "Camera settings" },
             contentPadding = PaddingValues(0.dp),
         ) {

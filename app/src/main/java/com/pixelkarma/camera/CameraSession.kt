@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.concurrent.Executors
+import java.util.concurrent.ForkJoinPool
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -73,9 +74,11 @@ internal class CameraSession(
     private val manager = activity.getSystemService(CameraManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val cameraWorker = Executors.newSingleThreadExecutor()
     private val store = CaptureStore(activity.contentResolver)
     private var texture: TextureView? = null
     private var active = false
+    private var destroyed = false
     private var reviewing = false
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -85,7 +88,7 @@ internal class CameraSession(
     private var repeating: CaptureRequest.Builder? = null
     private var recorder: MediaRecorder? = null
     private var pendingVideo: SavedCapture? = null
-    private var generation = 0
+    @Volatile private var generation = 0
     private var photoOrientation: Int? = null
     private var photoTimeout: Runnable? = null
     private var extensionSession: CameraExtensionSession? = null
@@ -106,6 +109,16 @@ internal class CameraSession(
         private set
     var grid by mutableStateOf(false)
     var level by mutableStateOf(false)
+    private class FocusAttempt(var startFrame: Long? = null)
+
+    private var focusAttempt: FocusAttempt? = null
+    private var focusTimeout: Runnable? = null
+    private var waitForFocus: (() -> Unit)? = null
+    private var activePhysicalId: String? = null
+    private var correctionMode: Int? = null
+    var tapFocusStatus by mutableStateOf(TapFocusStatus.IDLE)
+        private set
+
     var focusPoint by mutableStateOf<PointF?>(null)
         private set
     var focusLocked by mutableStateOf(false)
@@ -206,7 +219,7 @@ internal class CameraSession(
         pinch.isQuickScaleEnabled = false
         val taps = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent) = true
-            override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+            override fun onSingleTapUp(event: MotionEvent): Boolean {
                 focusAt(event.x, event.y, lock = false)
                 return true
             }
@@ -214,6 +227,7 @@ internal class CameraSession(
                 focusAt(event.x, event.y, lock = !focusLocked)
             }
         })
+        taps.setOnDoubleTapListener(null)
         var multiplePointers = false
         setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) multiplePointers = false
@@ -264,8 +278,15 @@ internal class CameraSession(
     }
 
     fun destroy() {
+        destroyed = true
         pause()
-        io.shutdown()
+        if (texture?.isAvailable != true) shutDownWorkers()
+    }
+
+    private fun shutDownWorkers() {
+        if (cameraWorker.isShutdown) return
+        cameraWorker.execute { io.shutdown() }
+        cameraWorker.shutdown()
     }
 
     fun retry() {
@@ -362,16 +383,15 @@ internal class CameraSession(
     }
 
     fun adjustExposure(value: Int) {
+        if (state != CameraState.READY) return
         val range = exposureRange ?: return
         exposure = range.clamp(value)
         refreshRepeating()
     }
 
     fun hideFocusIndicator() {
-        if (focusLocked) return
-        meteringRegion = null
-        focusPoint = null
-        refreshRepeating()
+        if (focusLocked || state != CameraState.READY) return
+        resumeContinuousFocus()
     }
 
     fun focusCenter() {
@@ -379,8 +399,9 @@ internal class CameraSession(
     }
 
     fun unlockFocus() {
-        resetFocus()
-        refreshRepeating()
+        if (state != CameraState.READY) return
+        exposure = 0
+        resumeContinuousFocus()
     }
 
     fun cancelCountdown() {
@@ -419,15 +440,20 @@ internal class CameraSession(
     }
 
     private fun resetFocus() {
+        clearFocusAttempt()
+        waitForFocus = null
         meteringRegion = null
         focusPoint = null
         focusLocked = false
+        tapFocusStatus = TapFocusStatus.IDLE
         exposure = 0
     }
 
     private fun focusAt(x: Float, y: Float, lock: Boolean) {
         val current = lens ?: return
         val view = texture ?: return
+        val builder = repeating ?: return
+        val target = session ?: return
         if (state != CameraState.READY || !focusAvailable) return
         val size = previewSize ?: return
         val frame = previewFrame(view, current) ?: return
@@ -435,44 +461,136 @@ internal class CameraSession(
         val placement = previewPlacement(view, size, current) ?: return
         val horizontal = ((x - (view.width - placement.width) / 2) / placement.width).coerceIn(0f, 1f)
         val vertical = ((y - (view.height - placement.height) / 2) / placement.height).coerceIn(0f, 1f)
-        val u = if (current.front) 1 - horizontal else horizontal
-        val (sensorX, sensorY) = when (current.sensorOrientation) {
-            90 -> vertical to (1 - u)
-            180 -> (1 - u) to (1 - vertical)
-            270 -> (1 - vertical) to u
-            else -> u to vertical
-        }
-        val sensor = current.characteristics[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE] ?: return
-        val bounds = if (current.zoomRatios == null && zoom > 1f) {
-            val halfWidth = (sensor.width() / zoom / 2).toInt()
-            val halfHeight = (sensor.height() / zoom / 2).toInt()
-            Rect(sensor.centerX() - halfWidth, sensor.centerY() - halfHeight,
-                sensor.centerX() + halfWidth, sensor.centerY() + halfHeight)
-        } else sensor
-        val width = maxOf(bounds.width() / 10, 1)
-        val height = maxOf(bounds.height() / 10, 1)
-        val left = (bounds.left + bounds.width() * sensorX - width / 2).roundToInt()
-            .coerceIn(bounds.left, bounds.right - width)
-        val top = (bounds.top + bounds.height() * sensorY - height / 2).roundToInt()
-            .coerceIn(bounds.top, bounds.bottom - height)
-        meteringRegion = MeteringRectangle(left, top, width, height, MeteringRectangle.METERING_WEIGHT_MAX)
+        val sensor = meteringSensor(current) ?: return
+        val crop = if (current.zoomRatios == null && zoom > 1f) {
+            val width = (sensor.width() / zoom).roundToInt().coerceAtLeast(1)
+            val height = (sensor.height() / zoom).roundToInt().coerceAtLeast(1)
+            MeteringArea(sensor.centerX() - width / 2, sensor.centerY() - height / 2, width, height)
+        } else MeteringArea(sensor.left, sensor.top, sensor.width(), sensor.height())
+        val area = previewMeteringArea(
+            horizontal, vertical, current.front, current.sensorOrientation, crop, size.width.toFloat() / size.height,
+        )
+        val autofocus = supportsTapFocus(current)
+        clearFocusAttempt()
+        meteringRegion = MeteringRectangle(area.left, area.top, area.width, area.height, MeteringRectangle.METERING_WEIGHT_MAX)
         focusLocked = lock
         focusPoint = PointF(x / view.width, y / view.height)
-        val builder = repeating ?: return
-        val target = session ?: return
-        try {
-            applyControls(builder, video = mode.video)
-            if (hasAutoFocus(current)) {
+        tapFocusStatus = if (autofocus) TapFocusStatus.SEARCHING else TapFocusStatus.EXPOSURE
+        if (autofocus) {
+            val attempt = FocusAttempt()
+            focusAttempt = attempt
+            val timeout = Runnable { finishFocusAttempt(attempt, focused = false) }
+            focusTimeout = timeout
+            try {
+                applyControls(builder, video = mode.video)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                 target.capture(builder.build(), null, handler)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                target.capture(builder.build(), null, handler)
+                target.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(
+                        session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
+                    ) {
+                        if (focusAttempt === attempt) attempt.startFrame = frameNumber
+                    }
+
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+                    ) = checkFocusResult(result)
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure,
+                    ) = finishFocusAttempt(attempt, focused = false)
+                }, handler)
+                handler.postDelayed(timeout, 1_250)
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not trigger autofocus", error)
+                finishFocusAttempt(attempt, focused = false)
+            } finally {
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
-            refreshRepeating()
-        } catch (error: Exception) {
-            Log.w(TAG, "Could not adjust focus", error)
         }
+        refreshRepeating()
+    }
+
+    private fun meteringSensor(current: Lens): Rect? {
+        val properties = current.characteristics
+        if (correctionMode == CaptureResult.DISTORTION_CORRECTION_MODE_OFF) {
+            properties[CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE]?.let { return it }
+        }
+        return properties[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE]
+    }
+
+    private fun supportsTapFocus(current: Lens): Boolean {
+        val properties = current.characteristics
+        if ((properties[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0) == 0 || !hasAutoFocus(current) ||
+            properties[CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE] == 0f
+        ) return false
+        // A logical camera can expose AF even when it has switched to a fixed-focus physical lens.
+        val physicalId = activePhysicalId ?: return true
+        val physical = runCatching { manager.getCameraCharacteristics(physicalId) }.getOrNull()
+        return physical?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) != 0f
+    }
+
+    private val previewResults = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+        ) {
+            if (session != this@CameraSession.session) return
+            correctionMode = result[CaptureResult.DISTORTION_CORRECTION_MODE]
+            val requestedZoom = if (Build.VERSION.SDK_INT >= 30) request[CaptureRequest.CONTROL_ZOOM_RATIO] else null
+            if (requestedZoom == null || abs(requestedZoom - zoom) < 0.01f) {
+                activePhysicalId = result[CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
+            }
+            checkFocusResult(result)
+        }
+    }
+
+    private fun checkFocusResult(result: TotalCaptureResult) {
+        val attempt = focusAttempt ?: return
+        val start = attempt.startFrame ?: return
+        if (result.frameNumber < start) return
+        when (result[CaptureResult.CONTROL_AF_STATE]) {
+            CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> finishFocusAttempt(attempt, focused = true)
+            CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> finishFocusAttempt(attempt, focused = false)
+        }
+    }
+
+    private fun finishFocusAttempt(attempt: FocusAttempt, focused: Boolean) {
+        if (focusAttempt !== attempt) return
+        clearFocusAttempt()
+        tapFocusStatus = if (focused) TapFocusStatus.FOCUSED else TapFocusStatus.UNCONFIRMED
+        val capture = waitForFocus
+        waitForFocus = null
+        capture?.invoke()
+    }
+
+    private fun clearFocusAttempt() {
+        focusTimeout?.let(handler::removeCallbacks)
+        focusTimeout = null
+        focusAttempt = null
+    }
+
+    private fun resumeContinuousFocus() {
+        val builder = repeating
+        val target = session
+        if (builder != null && target != null && tapFocusStatus != TapFocusStatus.EXPOSURE &&
+            tapFocusStatus != TapFocusStatus.IDLE
+        ) {
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                target.capture(builder.build(), null, handler)
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not cancel autofocus", error)
+            } finally {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            }
+        }
+        clearFocusAttempt()
+        meteringRegion = null
+        focusPoint = null
+        focusLocked = false
+        tapFocusStatus = TapFocusStatus.IDLE
+        refreshRepeating()
     }
 
     private fun refreshRepeating() {
@@ -485,7 +603,7 @@ internal class CameraSession(
             if (fast != null) {
                 fast.setRepeatingBurst(fast.createHighSpeedRequestList(request), null, handler)
             } else {
-                target.setRepeatingRequest(request, null, handler)
+                target.setRepeatingRequest(request, previewResults, handler)
             }
         }.onFailure { Log.w(TAG, "Could not update camera controls", it) }
     }
@@ -533,11 +651,14 @@ internal class CameraSession(
         val output = reader ?: return
         val current = lens ?: return
         beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else captureOrientation())
-        if (hasFlash && flash != PhotoFlash.OFF && mode != CaptureMode.PANORAMA &&
-            current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
-        ) {
-            prepareFlash(captureSession) { submitPhoto(device, current, captureSession, output) }
-        } else submitPhoto(device, current, captureSession, output)
+        val capture = {
+            if (hasFlash && flash != PhotoFlash.OFF && mode != CaptureMode.PANORAMA &&
+                current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
+            ) {
+                prepareFlash(captureSession) { submitPhoto(device, current, captureSession, output) }
+            } else submitPhoto(device, current, captureSession, output)
+        }
+        if (focusAttempt != null) waitForFocus = capture else capture()
     }
 
     private fun flashAeMode(): Int = when (flash) {
@@ -627,35 +748,37 @@ internal class CameraSession(
         val surface = createPreviewSurface(size)
         val token = generation
         val executor = activity.mainExecutor
+        fun openFailed(error: Exception) {
+            closeStreams()
+            fail("This camera mode couldn’t start on the selected lens.", error)
+        }
         val callback = object : CameraExtensionSession.StateCallback() {
             override fun onConfigured(configured: CameraExtensionSession) {
                 if (token != generation || !active) {
-                    configured.close()
+                    closeOnWorker(configured::close)
                     return
                 }
                 extensionSession = configured
-                try {
+                cameraOperation(token, ::openFailed) {
                     val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                         addTarget(surface)
                     }.build()
                     configured.setRepeatingRequest(request, executor, object : CameraExtensionSession.ExtensionCaptureCallback() {})
-                    state = CameraState.READY
-                } catch (error: Exception) {
-                    closeStreams()
-                    fail("This camera mode couldn’t start on the selected lens.", error)
+                    handler.post { if (token == generation) state = CameraState.READY }
                 }
             }
             override fun onConfigureFailed(configured: CameraExtensionSession) {
-                configured.close()
+                closeOnWorker(configured::close)
                 if (token == generation) {
                     closeStreams()
                     fail("This camera mode couldn’t start on the selected lens.")
                 }
             }
         }
-        device.createExtensionSession(ExtensionSessionConfiguration(
+        val configuration = ExtensionSessionConfiguration(
             kind, listOf(OutputConfiguration(surface), OutputConfiguration(output.surface)), executor, callback,
-        ))
+        )
+        cameraOperation(token, ::openFailed) { device.createExtensionSession(configuration) }
     }
 
     @RequiresApi(31)
@@ -752,52 +875,73 @@ internal class CameraSession(
         val videoSize = profile.size
         state = CameraState.STARTING_VIDEO
         closeStreams()
+        val token = generation
+        val orientation = captureOrientation()
+        fun prepareFailed(error: Exception) {
+            finishRecording(save = false, restorePreview = true)
+            report("Couldn’t start recording.", error)
+        }
         try {
             val capture = store.create(video = true)
             pendingVideo = capture
-            val output = requireNotNull(activity.contentResolver.openFileDescriptor(capture.uri, "w"))
-            output.use { descriptor ->
-                val mediaRecorder = newRecorder()
-                recorder = mediaRecorder
-                mediaRecorder.setOnErrorListener { source, _, _ ->
-                    if (source == recorder) {
-                        finishRecording(save = false, restorePreview = true)
-                        report("Recording ended before the video could be saved.")
+            val mediaRecorder = newRecorder()
+            recorder = mediaRecorder
+            mediaRecorder.setOnErrorListener { source, _, _ ->
+                if (source == recorder) {
+                    finishRecording(save = false, restorePreview = true)
+                    report("Recording ended before the video could be saved.")
+                }
+            }
+            cameraOperation(token, ::prepareFailed) {
+                val output = requireNotNull(activity.contentResolver.openFileDescriptor(capture.uri, "w"))
+                output.use { descriptor ->
+                    mediaRecorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    if (audio) mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    mediaRecorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                    mediaRecorder.setVideoSize(videoSize.width, videoSize.height)
+                    val playbackFps = if (speed || lapse) 30 else profile.fps
+                    if (speed) mediaRecorder.setCaptureRate(profile.fps.toDouble())
+                    if (lapse) mediaRecorder.setCaptureRate(2.0)
+                    mediaRecorder.setVideoFrameRate(playbackFps)
+                    mediaRecorder.setVideoEncodingBitRate(
+                        (videoSize.area() * playbackFps / 5).toInt().coerceIn(4_000_000, 45_000_000),
+                    )
+                    if (audio) {
+                        mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                        mediaRecorder.setAudioSamplingRate(48_000)
+                        mediaRecorder.setAudioEncodingBitRate(128_000)
+                    }
+                    mediaRecorder.setOrientationHint(orientation)
+                    mediaRecorder.setOutputFile(descriptor.fileDescriptor)
+                    mediaRecorder.prepare()
+                }
+                val recorderSurface = mediaRecorder.surface
+                handler.post configured@{
+                    if (token != generation) return@configured
+                    try {
+                        configure(
+                            device, current, videoSize, listOf(recorderSurface), CameraDevice.TEMPLATE_RECORD,
+                            "Couldn’t start recording.", profile = profile, constrained = speed,
+                            onFailure = { finishRecording(save = false, restorePreview = true) },
+                        ) {
+                            cameraOperation(token, ::prepareFailed) {
+                                mediaRecorder.start()
+                                val started = SystemClock.elapsedRealtime()
+                                handler.post recordingStarted@{
+                                    if (token != generation) return@recordingStarted
+                                    recordingStart = started
+                                    state = CameraState.RECORDING
+                                }
+                            }
+                        }
+                    } catch (error: Exception) {
+                        prepareFailed(error)
                     }
                 }
-                mediaRecorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-                if (audio) mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-                mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                mediaRecorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                mediaRecorder.setVideoSize(videoSize.width, videoSize.height)
-                val playbackFps = if (speed || lapse) 30 else profile.fps
-                if (speed) mediaRecorder.setCaptureRate(profile.fps.toDouble())
-                if (lapse) mediaRecorder.setCaptureRate(2.0)
-                mediaRecorder.setVideoFrameRate(playbackFps)
-                mediaRecorder.setVideoEncodingBitRate((videoSize.area() * playbackFps / 5).toInt().coerceIn(4_000_000, 45_000_000))
-                if (audio) {
-                    mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                    mediaRecorder.setAudioSamplingRate(48_000)
-                    mediaRecorder.setAudioEncodingBitRate(128_000)
-                }
-                mediaRecorder.setOrientationHint(captureOrientation())
-                mediaRecorder.setOutputFile(descriptor.fileDescriptor)
-                mediaRecorder.prepare()
-            }
-            val mediaRecorder = requireNotNull(recorder)
-            configure(
-                device, current, videoSize, listOf(mediaRecorder.surface), CameraDevice.TEMPLATE_RECORD,
-                "Couldn’t start recording.",
-                profile = profile, constrained = speed,
-                onFailure = { finishRecording(save = false, restorePreview = true) },
-            ) {
-                mediaRecorder.start()
-                recordingStart = SystemClock.elapsedRealtime()
-                state = CameraState.RECORDING
             }
         } catch (error: Exception) {
-            finishRecording(save = false, restorePreview = true)
-            report("Couldn’t start recording.", error)
+            prepareFailed(error)
         }
     }
 
@@ -807,36 +951,45 @@ internal class CameraSession(
     }
 
     private fun finishRecording(save: Boolean, restorePreview: Boolean) {
-        val mediaRecorder = recorder ?: run {
-            disposePendingVideo(publish = false)
+        val mediaRecorder = recorder
+        val capture = pendingVideo
+        recorder = null
+        pendingVideo = null
+        if (mediaRecorder == null) {
+            if (capture != null) disposeVideo(capture, publish = false)
             if (restorePreview) configurePreview()
             return
         }
         val shouldStop = save && state == CameraState.RECORDING
         state = CameraState.LOADING
-        // Stop the encoder while valid camera frames can still reach it.
-        val saved = shouldStop && runCatching(mediaRecorder::stop)
-            .onFailure { report("The video was too short or couldn’t be saved.", it) }
-            .isSuccess
-        closeStreams()
-        recorder = null
-        runCatching(mediaRecorder::release)
-        disposePendingVideo(publish = saved)
-        if (restorePreview) configurePreview()
+        val close = detachStreams()
+        val token = generation
+        closeOnWorker {
+            // Stop the encoder before closing its camera session so valid frames can still reach it.
+            val saved = shouldStop && runCatching(mediaRecorder::stop)
+                .onFailure { error -> handler.post { report("The video was too short or couldn’t be saved.", error) } }
+                .isSuccess
+            close?.invoke()
+            runCatching(mediaRecorder::release).onFailure { Log.w(TAG, "Could not release recorder", it) }
+            if (capture != null) disposeVideo(capture, publish = saved)
+            if (restorePreview) handler.post {
+                if (token == generation && active && !reviewing) configurePreview()
+            }
+        }
     }
 
-    private fun disposePendingVideo(publish: Boolean) {
-        val capture = pendingVideo ?: return
-        pendingVideo = null
-        try {
-            if (publish) io.execute {
-                runCatching { store.saveVideo(capture) }
-                    .onSuccess { handler.post { didSave(capture) } }
-                    .onFailure { error -> handler.post { report("Couldn’t save the video.", error) } }
-            } else store.discard(capture)
-        } catch (error: Exception) {
-            runCatching { store.discard(capture) }
-            report("Couldn’t save the video.", error)
+    private fun disposeVideo(capture: SavedCapture, publish: Boolean) {
+        io.execute {
+            val result = runCatching {
+                if (publish) store.saveVideo(capture) else {
+                    store.discard(capture)
+                    null
+                }
+            }
+            handler.post {
+                result.onSuccess { saved -> if (saved != null) didSave(saved) }
+                    .onFailure { report("Couldn’t save the video.", it) }
+            }
         }
     }
 
@@ -860,10 +1013,10 @@ internal class CameraSession(
             lens = current
             if (mode !in supportedModes) mode = CaptureMode.PHOTO
             val token = generation
-            manager.openCamera(current.deviceId, object : CameraDevice.StateCallback() {
+            val callback = object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     if (token != generation || !active) {
-                        device.close()
+                        closeOnWorker(device::close)
                         return
                     }
                     camera = device
@@ -874,13 +1027,17 @@ internal class CameraSession(
                 override fun onError(device: CameraDevice, error: Int) = lostCamera(device)
 
                 private fun lostCamera(device: CameraDevice) {
-                    if (device == camera || token == generation) {
+                    val isCurrentCamera = device == camera
+                    if (isCurrentCamera || token == generation) {
                         closeDevice()
                         fail("The camera is unavailable.")
                     }
-                    device.close()
+                    if (!isCurrentCamera) closeOnWorker(device::close)
                 }
-            }, handler)
+            }
+            cameraOperation(token, { fail("Couldn’t open the camera.", it) }) {
+                manager.openCamera(current.deviceId, callback, handler)
+            }
         } catch (error: Exception) {
             fail("Couldn’t open the camera.", error)
         }
@@ -953,7 +1110,7 @@ internal class CameraSession(
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
                     if (token != generation || !active) {
-                        configured.close()
+                        closeOnWorker(configured::close)
                         return
                     }
                     session = configured
@@ -965,14 +1122,20 @@ internal class CameraSession(
                             profile?.range?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                         }
                         repeating = builder
-                        if (constrained) {
-                            val fast = configured as CameraConstrainedHighSpeedCaptureSession
-                            highSpeed = fast
-                            fast.setRepeatingBurst(fast.createHighSpeedRequestList(builder.build()), null, handler)
-                        } else {
-                            configured.setRepeatingRequest(builder.build(), null, handler)
+                        val fast = if (constrained) configured as CameraConstrainedHighSpeedCaptureSession else null
+                        highSpeed = fast
+                        val request = builder.build()
+                        cameraOperation(token, { error ->
+                            onFailure()
+                            report(errorMessage, error)
+                        }) {
+                            if (fast != null) {
+                                fast.setRepeatingBurst(fast.createHighSpeedRequestList(request), null, handler)
+                            } else {
+                                configured.setRepeatingRequest(request, previewResults, handler)
+                            }
+                            handler.post { if (token == generation && active) onReady() }
                         }
-                        onReady()
                     } catch (error: Exception) {
                         onFailure()
                         report(errorMessage, error)
@@ -980,7 +1143,7 @@ internal class CameraSession(
                 }
 
                 override fun onConfigureFailed(configured: CameraCaptureSession) {
-                    configured.close()
+                    closeOnWorker(configured::close)
                     if (token == generation) {
                         onFailure()
                         report(errorMessage)
@@ -988,7 +1151,10 @@ internal class CameraSession(
                 }
             },
         )
-        device.createCaptureSession(configuration)
+        cameraOperation(token, { error ->
+            onFailure()
+            report(errorMessage, error)
+        }) { device.createCaptureSession(configuration) }
     }
 
     private fun captureBuilder(device: CameraDevice, lens: Lens, template: Int): CaptureRequest.Builder {
@@ -1004,7 +1170,10 @@ internal class CameraSession(
         val current = lens ?: return
         val focus = if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
             else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        if (meteringRegion != null && hasAutoFocus(current)) {
+        val focusRegion = meteringRegion?.takeIf {
+            tapFocusStatus != TapFocusStatus.IDLE && tapFocusStatus != TapFocusStatus.EXPOSURE
+        }
+        if (focusRegion != null && hasAutoFocus(current)) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
         } else if (current.characteristics[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES]
                 ?.contains(focus) == true
@@ -1013,7 +1182,7 @@ internal class CameraSession(
         }
         val region = meteringRegion
         if ((current.characteristics[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0) > 0) {
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS, region?.let { arrayOf(it) })
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, focusRegion?.let { arrayOf(it) })
         }
         if ((current.characteristics[CameraCharacteristics.CONTROL_MAX_REGIONS_AE] ?: 0) > 0) {
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, region?.let { arrayOf(it) })
@@ -1140,27 +1309,68 @@ internal class CameraSession(
         cancelCountdown()
         finishRecording(save = true, restorePreview = false)
         closeStreams()
-        camera?.close()
+        camera?.let { closeOnWorker(it::close) }
         camera = null
         state = CameraState.LOADING
     }
 
     private fun closeStreams() {
+        detachStreams()?.let(::closeOnWorker)
+    }
+
+    private fun detachStreams(): (() -> Unit)? {
         generation++
+        clearFocusAttempt()
+        waitForFocus = null
+        activePhysicalId = null
+        correctionMode = null
+        if (tapFocusStatus == TapFocusStatus.SEARCHING) tapFocusStatus = TapFocusStatus.UNCONFIRMED
         flashDecision?.let(handler::removeCallbacks)
         flashDecision = null
-        session?.close()
+        val oldSession = session
+        val oldExtension = extensionSession
+        val oldReader = reader
+        val oldPreview = preview
         session = null
         highSpeed = null
-        if (Build.VERSION.SDK_INT >= 31) extensionSession?.close()
         extensionSession = null
         repeating = null
-        reader?.close()
         reader = null
         clearPhoto()
-        preview?.release()
         preview = null
         previewSize = null
+        if (oldSession == null && oldExtension == null && oldReader == null && oldPreview == null) return null
+        return {
+            try {
+                oldSession?.close()
+                if (Build.VERSION.SDK_INT >= 31) oldExtension?.close()
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not close camera session", error)
+            } finally {
+                oldReader?.close()
+                oldPreview?.release()
+            }
+        }
+    }
+
+    private fun cameraOperation(token: Int, onError: (Exception) -> Unit, operation: () -> Unit) {
+        if (cameraWorker.isShutdown) return
+        cameraWorker.execute {
+            if (token != generation) return@execute
+            try {
+                operation()
+            } catch (error: Exception) {
+                handler.post { if (token == generation) onError(error) }
+            }
+        }
+    }
+
+    private fun closeOnWorker(close: () -> Unit) {
+        // A late onOpened callback can still deliver a device after activity teardown.
+        val worker = if (cameraWorker.isShutdown) ForkJoinPool.commonPool() else cameraWorker
+        worker.execute {
+            runCatching(close).onFailure { Log.w(TAG, "Could not release camera resource", it) }
+        }
     }
 
     private fun fail(text: String, error: Throwable? = null) {
@@ -1178,7 +1388,11 @@ internal class CameraSession(
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
         closeDevice()
-        return true
+        texture = null
+        if (cameraWorker.isShutdown) return true
+        closeOnWorker(surface::release)
+        if (destroyed) shutDownWorkers()
+        return false
     }
 
     private companion object { const val TAG = "PkCamera" }

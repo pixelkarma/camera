@@ -4,6 +4,8 @@ import android.os.SystemClock
 import android.util.Size
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -127,10 +130,13 @@ internal fun CameraScreen(
     camera: CameraSession,
     rotation: Float,
     tilt: Float,
+    levelMovementAt: Long,
     startVideo: () -> Unit,
 ) {
     val recording = camera.state == CameraState.RECORDING
     val ready = camera.state == CameraState.READY
+    val takingPhoto = camera.state == CameraState.TAKING_PHOTO
+    val showPhotoControls = takingPhoto && camera.mode != CaptureMode.PANORAMA
     val configurable = ready || camera.state == CameraState.ERROR
     val windowHeight = LocalWindowInfo.current.containerSize.height
     val compact = with(LocalDensity.current) { windowHeight.toDp() < 480.dp }
@@ -144,8 +150,8 @@ internal fun CameraScreen(
         SessionGallery(camera, onClose = { showCaptures = false })
     }
     val focus = camera.focusPoint
-    LaunchedEffect(focus, camera.focusLocked, camera.exposure) {
-        if (focus != null && !camera.focusLocked) {
+    LaunchedEffect(focus, camera.focusLocked, camera.exposure, takingPhoto) {
+        if (focus != null && !camera.focusLocked && !takingPhoto) {
             delay(4_000)
             camera.hideFocusIndicator()
         }
@@ -153,8 +159,8 @@ internal fun CameraScreen(
 
     Box(Modifier.fillMaxSize().background(Background)) {
         AndroidView(factory = { camera.previewView() }, modifier = Modifier.fillMaxSize())
-        ViewfinderGuides(camera, tilt)
-        if (focus != null && camera.focusAvailable && ready) FocusControls(camera, rotation)
+        ViewfinderGuides(camera, tilt, levelMovementAt)
+        if (focus != null && camera.focusAvailable && (ready || showPhotoControls)) FocusControls(camera, rotation)
         Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)) {
             if (recording) {
                 RecordingTimer(camera.recordingStart, Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
@@ -174,7 +180,7 @@ internal fun CameraScreen(
                     FilledTonalButton(onClick = camera::retry, modifier = Modifier.rotate(rotation)) { Text("Retry") }
                 }
             }
-            val processingPhoto = camera.state == CameraState.TAKING_PHOTO &&
+            val processingPhoto = takingPhoto &&
                 (camera.mode.extension != null || camera.mode == CaptureMode.PANORAMA && !camera.panoramaActive)
             if (camera.mode == CaptureMode.PANORAMA && (camera.panoramaActive || ready)) {
                 PanoramaSweepGuide(camera.panoramaGuide ?: PanoramaGuide(), Modifier.align(Alignment.Center))
@@ -194,7 +200,7 @@ internal fun CameraScreen(
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(if (compact) 52.dp else 142.dp)) {
-                    if ((ready || recording) && camera.zoomAvailable && camera.zoomPresets().size > 1) {
+                    if ((ready || recording || showPhotoControls) && camera.zoomAvailable && camera.zoomPresets().size > 1) {
                         Box(Modifier.align(Alignment.BottomCenter)) { ZoomControl(camera, compact, rotation) }
                     }
                     if (!recording && camera.state != CameraState.STARTING_VIDEO) {
@@ -212,6 +218,7 @@ internal fun CameraScreen(
                         Shutter(
                             mode = camera.mode,
                             enabled = ready || recording || camera.panoramaActive,
+                            keepAppearance = showPhotoControls,
                             recording = recording,
                             cancelPanorama = camera.panoramaActive,
                             onTap = {
@@ -232,12 +239,22 @@ internal fun CameraScreen(
 }
 
 @Composable
+internal fun viewfinderButtonColors(camera: CameraSession) =
+    if (camera.state == CameraState.TAKING_PHOTO && camera.mode != CaptureMode.PANORAMA) {
+        ButtonDefaults.filledTonalButtonColors(
+            disabledContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+            disabledContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+    } else ButtonDefaults.filledTonalButtonColors()
+
+@Composable
 private fun LensControl(camera: CameraSession, enabled: Boolean, rotation: Float, modifier: Modifier) {
     var expanded by remember { mutableStateOf(false) }
     if (camera.lenses.size < 2) return
     Box(modifier) {
         FilledTonalButton(
             onClick = { expanded = true }, enabled = enabled,
+            colors = viewfinderButtonColors(camera),
             modifier = Modifier.rotate(rotation).semantics { contentDescription = "Select camera" },
             contentPadding = PaddingValues(horizontal = 12.dp),
         ) { Text("Lens", maxLines = 1) }
@@ -258,7 +275,8 @@ private fun ModeControl(camera: CameraSession, enabled: Boolean, rotation: Float
     var expanded by remember { mutableStateOf(false) }
     Box(modifier) {
         FilledTonalButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.rotate(rotation)
-            .semantics { contentDescription = "Capture mode" }, contentPadding = PaddingValues(horizontal = 12.dp)) {
+            .semantics { contentDescription = "Capture mode" }, contentPadding = PaddingValues(horizontal = 12.dp),
+            colors = viewfinderButtonColors(camera)) {
             Text(camera.mode.label, maxLines = 1)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
@@ -345,8 +363,22 @@ private fun PanoramaSweepGuide(guide: PanoramaGuide, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun ViewfinderGuides(camera: CameraSession, tilt: Float) {
+private fun ViewfinderGuides(camera: CameraSession, tilt: Float, levelMovementAt: Long) {
     val focus = camera.focusPoint
+    var showLevel by remember { mutableStateOf(false) }
+    LaunchedEffect(camera.level, levelMovementAt) {
+        val remaining = 950L - (SystemClock.elapsedRealtime() - levelMovementAt)
+        showLevel = camera.level && levelMovementAt != 0L && remaining > 0L
+        if (showLevel) {
+            delay(remaining)
+            showLevel = false
+        }
+    }
+    val levelAlpha by animateFloatAsState(
+        if (showLevel) 1f else 0f,
+        animationSpec = tween(if (showLevel) 110 else 320),
+        label = "Level visibility",
+    )
     if (!camera.grid && !camera.level && focus == null) return
     Canvas(Modifier.fillMaxSize()) {
         val aspect = 1f / camera.previewAspect
@@ -362,19 +394,27 @@ private fun ViewfinderGuides(camera: CameraSession, tilt: Float) {
                 drawLine(color, Offset(frame.left, y), Offset(frame.right, y), 1.dp.toPx())
             }
         }
-        if (camera.level) {
+        val opacity = levelAlpha
+        if (camera.level && opacity > 0f) {
             val half = 34.dp.toPx()
-            drawLine(Color.White.copy(alpha = 0.65f), center - Offset(half * 1.45f, 0f), center - Offset(half * 1.1f, 0f), 2.dp.toPx())
-            drawLine(Color.White.copy(alpha = 0.65f), center + Offset(half * 1.1f, 0f), center + Offset(half * 1.45f, 0f), 2.dp.toPx())
+            val reference = Color.White.copy(alpha = 0.65f * opacity)
+            drawLine(reference, center - Offset(half * 1.45f, 0f), center - Offset(half * 1.1f, 0f), 2.dp.toPx())
+            drawLine(reference, center + Offset(half * 1.1f, 0f), center + Offset(half * 1.45f, 0f), 2.dp.toPx())
             rotate(-tilt, center) {
-                drawLine(if (abs(tilt) <= 1f) Accent else Color.White, center - Offset(half, 0f),
-                    center + Offset(half, 0f), 2.dp.toPx(), StrokeCap.Round)
+                val indicator = (if (abs(tilt) <= 1f) Accent else Color.White).copy(alpha = opacity)
+                drawLine(indicator, center - Offset(half, 0f), center + Offset(half, 0f), 2.dp.toPx(), StrokeCap.Round)
             }
         }
         if (focus != null && camera.focusAvailable) {
             val half = 25.dp.toPx()
             val point = Offset(focus.x * size.width, focus.y * size.height)
-            drawRoundRect(Accent, point - Offset(half, half), DrawSize(half * 2, half * 2),
+            val focusColor = when (camera.tapFocusStatus) {
+                TapFocusStatus.FOCUSED -> Color(0xFFA2F4A6)
+                TapFocusStatus.UNCONFIRMED -> Color(0xFFFFC66D)
+                TapFocusStatus.EXPOSURE -> Color.White
+                else -> Accent
+            }
+            drawRoundRect(focusColor, point - Offset(half, half), DrawSize(half * 2, half * 2),
                 CornerRadius(4.dp.toPx()), style = Stroke(1.5.dp.toPx()))
         }
     }
@@ -390,21 +430,31 @@ private fun FocusControls(camera: CameraSession, rotation: Float) {
     val vertical = with(density) { (size.height * focus.y).toDp() + 27.dp }
         .coerceIn(68.dp, with(density) { size.height.toDp() }.minus(290.dp).coerceAtLeast(68.dp))
     val range = camera.exposureRange
-    if (!camera.focusLocked && (range == null || range.lower == range.upper)) return
-    Row(
-        Modifier.absoluteOffset(horizontal, vertical).clip(CircleShape).background(Control).padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val status = when (camera.tapFocusStatus) {
+        TapFocusStatus.EXPOSURE -> "Exposure only"
+        TapFocusStatus.SEARCHING -> "Focusing"
+        TapFocusStatus.FOCUSED -> "Focused"
+        TapFocusStatus.UNCONFIRMED -> "Focus not confirmed"
+        TapFocusStatus.IDLE -> return
+    }
+    Column(
+        Modifier.absoluteOffset(horizontal, vertical).clip(RoundedCornerShape(14.dp)).background(Control)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (range != null && range.lower != range.upper) {
-            Slider(
-                value = camera.exposure.toFloat(),
-                onValueChange = { camera.adjustExposure(it.roundToInt()) },
-                valueRange = range.lower.toFloat()..range.upper.toFloat(),
-                modifier = Modifier.width(128.dp).semantics { contentDescription = "Exposure compensation" },
-            )
-        }
-        if (camera.focusLocked) {
-            TextButton(onClick = camera::unlockFocus, modifier = Modifier.rotate(rotation)) { Text("Unlock") }
+        Text(status, style = MaterialTheme.typography.labelSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (range != null && range.lower != range.upper) {
+                Slider(
+                    value = camera.exposure.toFloat(),
+                    onValueChange = { camera.adjustExposure(it.roundToInt()) },
+                    valueRange = range.lower.toFloat()..range.upper.toFloat(),
+                    modifier = Modifier.width(128.dp).semantics { contentDescription = "Exposure compensation" },
+                )
+            }
+            if (camera.focusLocked) {
+                TextButton(onClick = camera::unlockFocus, modifier = Modifier.rotate(rotation)) { Text("Unlock") }
+            }
         }
     }
 }
@@ -413,6 +463,7 @@ private fun FocusControls(camera: CameraSession, rotation: Float) {
 private fun Shutter(
     mode: CaptureMode,
     enabled: Boolean,
+    keepAppearance: Boolean,
     recording: Boolean,
     cancelPanorama: Boolean,
     onTap: () -> Unit,
@@ -430,11 +481,12 @@ private fun Shutter(
         label = "Shutter ring",
     )
     val center = if (recording) RecordingRed else Color.White
+    val opacity = if (enabled || keepAppearance) 1f else 0.45f
     Box(
         Modifier.size(if (compact) 64.dp else 80.dp)
             .clip(CircleShape)
             .background(Control)
-            .border(3.dp, ring.copy(alpha = if (enabled) 1f else 0.45f), CircleShape)
+            .border(3.dp, ring.copy(alpha = opacity), CircleShape)
             .semantics { contentDescription = label }
             .combinedClickable(
                 enabled = enabled,
@@ -449,7 +501,7 @@ private fun Shutter(
         Box(
             Modifier.size(if (recording || cancelPanorama) 28.dp else if (compact) 48.dp else 60.dp)
                 .background(
-                    center.copy(alpha = if (enabled) 1f else 0.45f),
+                    center.copy(alpha = opacity),
                     if (recording || cancelPanorama) RoundedCornerShape(6.dp) else CircleShape,
                 ),
         )
@@ -468,6 +520,7 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     }
     fun display(ratio: Float): String = "${formatter.format(ratio * magnification)}×"
     fun step(direction: Int): Boolean {
+        if (camera.state == CameraState.TAKING_PHOTO) return false
         val next = if (direction > 0) presets.firstOrNull { it > camera.zoom + 0.015f }
             else presets.lastOrNull { it < camera.zoom - 0.015f }
         if (next == null) return false

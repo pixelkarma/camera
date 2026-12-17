@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
@@ -16,9 +17,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
+import kotlin.math.abs
 
 class CameraActivity : ComponentActivity() {
     private lateinit var camera: CameraSession
@@ -28,6 +31,8 @@ class CameraActivity : ComponentActivity() {
     private var recordAfterPermission = false
     private var deviceOrientation by mutableIntStateOf(0)
     private var levelTilt by mutableFloatStateOf(0f)
+    private var levelMovementAt by mutableLongStateOf(0L)
+    private var stableAngle: Int? = null
     private val orientationListener by lazy {
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(degrees: Int) {
@@ -35,6 +40,13 @@ class CameraActivity : ComponentActivity() {
                     val nearest = (degrees + 45) / 90 * 90
                     deviceOrientation = nearest % 360
                     levelTilt = (degrees - nearest).toFloat()
+                    val previous = stableAngle
+                    if (previous == null) {
+                        stableAngle = degrees
+                    } else if (abs((degrees - previous + 540) % 360 - 180) >= 2) {
+                        stableAngle = degrees
+                        levelMovementAt = SystemClock.elapsedRealtime()
+                    }
                 }
             }
         }
@@ -63,7 +75,13 @@ class CameraActivity : ComponentActivity() {
             LaunchedEffect(camera.state) { startPendingRecording() }
             PkCameraTheme {
                 if (permitted) {
-                    CameraScreen(camera, -deviceOrientation.toFloat(), if (camera.level) levelTilt else 0f, ::requestVideo)
+                    CameraScreen(
+                        camera = camera,
+                        rotation = -deviceOrientation.toFloat(),
+                        tilt = if (camera.level) levelTilt else 0f,
+                        levelMovementAt = if (camera.level) levelMovementAt else 0L,
+                        startVideo = ::requestVideo,
+                    )
                 } else {
                     PermissionScreen(-deviceOrientation.toFloat(), ::requestCamera)
                 }
@@ -83,6 +101,8 @@ class CameraActivity : ComponentActivity() {
     override fun onPause() {
         resumed = false
         orientationListener.disable()
+        stableAngle = null
+        levelMovementAt = 0L
         camera.pause()
         super.onPause()
     }
