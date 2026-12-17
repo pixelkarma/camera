@@ -3,6 +3,7 @@ package com.pixelkarma.camera
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 
 internal data class SavedCapture(val uri: Uri, val mimeType: String)
@@ -26,7 +27,7 @@ internal class CaptureStore(private val resolver: ContentResolver) {
         return SavedCapture(uri, mimeType)
     }
 
-    fun publish(capture: SavedCapture) {
+    private fun publish(capture: SavedCapture) {
         val updated = resolver.update(capture.uri, ContentValues().apply {
             put(MediaStore.MediaColumns.IS_PENDING, 0)
         }, null, null)
@@ -37,10 +38,25 @@ internal class CaptureStore(private val resolver: ContentResolver) {
         resolver.delete(capture.uri, null, null)
     }
 
-    fun savePhoto(jpeg: ByteArray): SavedCapture {
-        val capture = create(video = false)
+    fun savePhoto(jpeg: ByteArray, orientation: Int): SavedCapture = finish(create(video = false)) { capture ->
+        requireNotNull(resolver.openOutputStream(capture.uri)).use {
+            writeJpegWithOrientation(jpeg, orientation, it)
+        }
+    }
+
+    fun saveVideo(capture: SavedCapture): SavedCapture = finish(capture) {
+        val readDescriptor = requireNotNull(resolver.openFileDescriptor(capture.uri, "r"))
+        ParcelFileDescriptor.AutoCloseInputStream(readDescriptor).use { input ->
+            val writeDescriptor = requireNotNull(resolver.openFileDescriptor(capture.uri, "rw"))
+            ParcelFileDescriptor.AutoCloseOutputStream(writeDescriptor).use { output ->
+                stripMp4Metadata(input.channel, output.channel)
+            }
+        }
+    }
+
+    private fun finish(capture: SavedCapture, write: (SavedCapture) -> Unit): SavedCapture {
         try {
-            requireNotNull(resolver.openOutputStream(capture.uri)).use { it.write(jpeg) }
+            write(capture)
             publish(capture)
             return capture
         } catch (error: Exception) {

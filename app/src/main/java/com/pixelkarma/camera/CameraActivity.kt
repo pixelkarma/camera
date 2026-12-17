@@ -4,10 +4,10 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.OrientationEventListener
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -16,6 +16,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
@@ -27,6 +29,19 @@ class CameraActivity : ComponentActivity() {
     private var permitted by mutableStateOf(false)
     private var resumed = false
     private var recordAfterPermission = false
+    private var deviceOrientation by mutableIntStateOf(0)
+    private var levelTilt by mutableFloatStateOf(0f)
+    private val orientationListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(degrees: Int) {
+                if (degrees != ORIENTATION_UNKNOWN) {
+                    val nearest = (degrees + 45) / 90 * 90
+                    deviceOrientation = nearest % 360
+                    levelTilt = (degrees - nearest).toFloat()
+                }
+            }
+        }
+    }
 
     private val cameraPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -50,7 +65,7 @@ class CameraActivity : ComponentActivity() {
                 SavedCapture(uri.toUri(), type)
             }
         }
-        camera = CameraSession(this, lastCapture) { capture ->
+        camera = CameraSession(this, lastCapture, { deviceOrientation }) { capture ->
             settings.edit {
                 putString("last_uri", capture.uri.toString())
                 putString("last_type", capture.mimeType)
@@ -61,9 +76,9 @@ class CameraActivity : ComponentActivity() {
             LaunchedEffect(camera.state) { startPendingRecording() }
             PkCameraTheme {
                 if (permitted) {
-                    CameraScreen(camera, startVideo = ::requestVideo, openCapture = ::openCapture)
+                    CameraScreen(camera, -deviceOrientation.toFloat(), if (camera.level) levelTilt else 0f, ::requestVideo, ::openCapture)
                 } else {
-                    PermissionScreen(::requestCamera)
+                    PermissionScreen(-deviceOrientation.toFloat(), ::requestCamera)
                 }
             }
         }
@@ -72,6 +87,7 @@ class CameraActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        orientationListener.enable()
         permitted = hasPermission(Manifest.permission.CAMERA)
         if (permitted) camera.resume()
         startPendingRecording()
@@ -79,6 +95,7 @@ class CameraActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
+        orientationListener.disable()
         camera.pause()
         super.onPause()
     }
@@ -86,11 +103,6 @@ class CameraActivity : ComponentActivity() {
     override fun onDestroy() {
         camera.destroy()
         super.onDestroy()
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        camera.updateTransform()
     }
 
     private fun requestCamera() {
@@ -104,7 +116,9 @@ class CameraActivity : ComponentActivity() {
     }
 
     private fun requestVideo() {
-        if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+        if (!camera.acceptsAudio) {
+            camera.startVideo(withAudio = false)
+        } else if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
             camera.startVideo(withAudio = true)
         } else if (settings.getBoolean("asked_for_audio", false)) {
             camera.startVideo(withAudio = false)

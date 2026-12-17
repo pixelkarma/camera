@@ -1,0 +1,34 @@
+package com.pixelkarma.camera
+
+import kotlin.random.Random
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class PanoramaTest {
+    @Test
+    fun findsTheOverlapOfTwoFramesWithExposureAndVerticalShift() {
+        val width = 112
+        val height = 84
+        val dx = 41
+        val dy = 6
+        val random = Random(42)
+        val world = Array(height + dy) { IntArray(width + dx) { random.nextInt(20, 205) } }
+
+        val first = IntArray(width * height) { index -> world[index / width][index % width] }
+        val second = IntArray(width * height) { index -> world[index / width + dy][index % width + dx] + 18 }
+
+        assertEquals(dx to dy, findPanoramaOffset(first, second, width, height))
+    }
+
+    @Test
+    fun rejectsBlankFrames() {
+        val width = 112
+        val height = 84
+        val blank = IntArray(width * height) { 120 }
+
+        assertThrows(IllegalArgumentException::class.java) {
+            findPanoramaOffset(blank, blank, width, height)
+        }
+    }
+}

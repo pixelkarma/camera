@@ -4,15 +4,25 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.util.SizeF
+import androidx.annotation.RequiresApi
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
+import android.hardware.camera2.CameraExtensionCharacteristics
+import android.hardware.camera2.CameraExtensionSession
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.ExtensionSessionConfiguration
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
@@ -22,25 +32,44 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
-import android.view.OrientationEventListener
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
-internal enum class CaptureMode(val label: String) { PHOTO("Photo"), VIDEO("Video") }
+internal enum class CaptureMode(val label: String, val video: Boolean = false) {
+    PHOTO("Photo"), VIDEO("Video", true), PORTRAIT("Portrait"), NIGHT("Night"), HDR("HDR"),
+    PANORAMA("Panorama"), TIME_LAPSE("Time-lapse", true), SLOW_MO("Slow-mo", true);
+
+    val extension: Int?
+        get() {
+            if (Build.VERSION.SDK_INT < 31) return null
+            return when (this) {
+                PORTRAIT -> CameraExtensionCharacteristics.EXTENSION_BOKEH
+                NIGHT -> CameraExtensionCharacteristics.EXTENSION_NIGHT
+                HDR -> CameraExtensionCharacteristics.EXTENSION_HDR
+                else -> null
+            }
+        }
+}
 internal enum class CameraState { LOADING, READY, TAKING_PHOTO, STARTING_VIDEO, RECORDING, ERROR }
 
 internal class CameraSession(
     private val activity: Activity,
     initialCapture: SavedCapture?,
+    private val deviceOrientation: () -> Int,
     private val onCaptureSaved: (SavedCapture) -> Unit,
 ) : TextureView.SurfaceTextureListener {
     private val manager = activity.getSystemService(CameraManager::class.java)
@@ -58,12 +87,77 @@ internal class CameraSession(
     private var recorder: MediaRecorder? = null
     private var pendingVideo: SavedCapture? = null
     private var generation = 0
-    private var orientation = 0
-    private val orientationListener = object : OrientationEventListener(activity) {
-        override fun onOrientationChanged(degrees: Int) {
-            if (degrees != ORIENTATION_UNKNOWN) orientation = ((degrees + 45) / 90 * 90) % 360
+    private var photoOrientation: Int? = null
+    private var photoTimeout: Runnable? = null
+    private var extensionSession: CameraExtensionSession? = null
+    private var highSpeed: CameraConstrainedHighSpeedCaptureSession? = null
+    private var countdownTask: Runnable? = null
+    private var meteringRegion: MeteringRectangle? = null
+    private var flashDecision: Runnable? = null
+
+    var flash by mutableStateOf(PhotoFlash.OFF)
+        private set
+    var torch by mutableStateOf(false)
+        private set
+    var timer by mutableIntStateOf(0)
+        private set
+    var countdown by mutableIntStateOf(0)
+        private set
+    var aspect by mutableStateOf(PhotoAspect.STANDARD)
+        private set
+    var grid by mutableStateOf(false)
+    var level by mutableStateOf(false)
+    var focusPoint by mutableStateOf<PointF?>(null)
+        private set
+    var focusLocked by mutableStateOf(false)
+        private set
+    var exposure by mutableIntStateOf(0)
+        private set
+    var videoProfiles by mutableStateOf(emptyList<VideoProfile>())
+        private set
+    var videoProfile by mutableStateOf<VideoProfile?>(null)
+        private set
+    private var slowMotion: VideoProfile? = null
+    var supportedModes by mutableStateOf(listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.TIME_LAPSE))
+        private set
+
+    private val panorama = Panorama(activity, handler, ::capturePhoto, ::captureOrientation,
+        ::savePanorama,
+        ::reportPanoramaFailure,
+    )
+    val panoramaGuidance: String? get() = panorama.guidance
+    val panoramaActive: Boolean get() = panorama.active
+    val focusAvailable: Boolean get() = mode.extension == null && !panorama.active && highSpeed == null
+    val zoomAvailable: Boolean get() = mode.extension == null && mode != CaptureMode.PANORAMA && highSpeed == null
+    val previewAspect: Float get() = when {
+        state == CameraState.RECORDING || state == CameraState.STARTING_VIDEO || mode.video ->
+            (if (mode == CaptureMode.SLOW_MO) slowMotion else videoProfile)?.size
+                ?.let { it.width.toFloat() / it.height } ?: (16f / 9)
+        mode == CaptureMode.PANORAMA -> PhotoAspect.STANDARD.ratio
+        else -> aspect.ratio
+    }
+
+    private fun reportPanoramaFailure(text: String) {
+        report(text)
+    }
+
+    private fun savePanorama(frames: List<ByteArray>, orientation: Int, reverse: Boolean) {
+        val token = generation
+        state = CameraState.TAKING_PHOTO
+        io.execute {
+            val result = runCatching { store.savePhoto(stitchPanorama(frames, orientation, reverse), orientation) }
+            handler.post {
+                if (generation == token) state = CameraState.READY
+                result.onSuccess(::didSave).onFailure { error ->
+                    report("Couldn’t stitch the panorama. Try a slower sweep with more detail in the scene.", error)
+                }
+            }
         }
     }
+
+    val hasFlash: Boolean get() = lens?.characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+    val exposureRange get() = lens?.characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+    val acceptsAudio get() = mode == CaptureMode.PHOTO || mode == CaptureMode.VIDEO
 
     var lenses by mutableStateOf(emptyList<Lens>())
         private set
@@ -90,7 +184,7 @@ internal class CameraSession(
             }?.name ?: current.name
         } ?: "Camera"
 
-    // The preview handles pinch only. ZoomControl provides accessible zoom actions.
+    // Focus also has a center action in the viewfinder controls.
     @SuppressLint("ClickableViewAccessibility")
     fun previewView(): TextureView = TextureView(activity).apply {
         texture = this
@@ -102,8 +196,28 @@ internal class CameraSession(
             }
         })
         pinch.isQuickScaleEnabled = false
+        val taps = GestureDetector(activity, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(event: MotionEvent) = true
+            override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+                focusAt(event.x, event.y, lock = false)
+                return true
+            }
+            override fun onLongPress(event: MotionEvent) {
+                focusAt(event.x, event.y, lock = !focusLocked)
+            }
+        })
+        var multiplePointers = false
         setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) multiplePointers = false
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !multiplePointers) {
+                multiplePointers = true
+                val cancel = MotionEvent.obtain(event)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                taps.onTouchEvent(cancel)
+                cancel.recycle()
+            }
             pinch.onTouchEvent(event)
+            if (!multiplePointers) taps.onTouchEvent(event)
             true
         }
         if (isAvailable) reopen()
@@ -112,13 +226,11 @@ internal class CameraSession(
     fun resume() {
         if (active) return
         active = true
-        orientationListener.enable()
         reopen()
     }
 
     fun pause() {
         active = false
-        orientationListener.disable()
         closeDevice()
     }
 
@@ -136,12 +248,23 @@ internal class CameraSession(
 
     fun selectLens(next: Lens) {
         if (state != CameraState.READY && state != CameraState.ERROR) return
+        cancelCountdown()
+        panorama.cancel()
         val current = lens
+        val previousMode = mode
+        val previousProfile = videoProfile
         lens = next
+        resetFocus()
+        if (next != current) {
+            refreshCapabilities(next)
+        }
+        if (mode !in supportedModes) mode = CaptureMode.PHOTO
         if (state == CameraState.READY && next.deviceId == current?.deviceId &&
-            next.physicalId == current.physicalId
+            next.physicalId == current.physicalId && mode == previousMode && mode.extension == null &&
+            (!mode.video || previousProfile == videoProfile)
         ) {
-            updateZoom(next.initialZoom)
+            zoom = next.initialZoom
+            refreshRepeating()
         } else {
             zoom = next.initialZoom
             reopen()
@@ -150,7 +273,12 @@ internal class CameraSession(
 
     fun selectMode(next: CaptureMode) {
         if ((state != CameraState.READY && state != CameraState.ERROR) || mode == next) return
+        if (next !in supportedModes) return
+        cancelCountdown()
+        panorama.cancel()
+        resetFocus()
         mode = next
+        if (next == CaptureMode.PANORAMA) zoom = lens?.initialZoom ?: 1f
         if (camera == null) reopen() else configurePreview()
     }
 
@@ -166,27 +294,381 @@ internal class CameraSession(
 
     fun updateZoom(requested: Float) {
         val current = lens ?: return
-        if (state != CameraState.READY && state != CameraState.RECORDING) return
+        if ((state != CameraState.READY && state != CameraState.RECORDING) ||
+            !zoomAvailable
+        ) return
         zoom = requested.coerceIn(current.minZoom, current.maxZoom)
+        refreshRepeating()
+    }
+
+    fun setPhotoFlash(next: PhotoFlash) {
+        if (!hasFlash || state != CameraState.READY) return
+        flash = next
+        refreshRepeating()
+    }
+
+    fun toggleTorch() {
+        if (!hasFlash || (state != CameraState.READY && state != CameraState.RECORDING)) return
+        torch = !torch
+        refreshRepeating()
+    }
+
+    fun chooseTimer(seconds: Int) {
+        if (seconds in listOf(0, 3, 10)) timer = seconds
+    }
+
+    fun setPhotoAspect(next: PhotoAspect) {
+        if (state != CameraState.READY || mode.video || panorama.active || aspect == next) return
+        aspect = next
+        resetFocus()
+        configurePreview()
+    }
+
+    fun chooseVideoProfile(next: VideoProfile) {
+        if (state != CameraState.READY || next !in videoProfiles) return
+        videoProfile = next
+        if (mode.video) configurePreview()
+    }
+
+    fun adjustExposure(value: Int) {
+        val range = exposureRange ?: return
+        exposure = range.clamp(value)
+        refreshRepeating()
+    }
+
+    fun hideFocusIndicator() {
+        if (focusLocked) return
+        meteringRegion = null
+        focusPoint = null
+        refreshRepeating()
+    }
+
+    fun focusCenter() {
+        texture?.let { focusAt(it.width / 2f, it.height / 2f, lock = false) }
+    }
+
+    fun unlockFocus() {
+        resetFocus()
+        refreshRepeating()
+    }
+
+    fun cancelCountdown() {
+        countdownTask?.let(handler::removeCallbacks)
+        countdownTask = null
+        countdown = 0
+    }
+
+    private fun refreshCapabilities(current: Lens) {
+        val previous = videoProfile
+        videoProfiles = current.videoProfiles()
+        videoProfile = videoProfiles.firstOrNull { it.size == previous?.size && it.fps == previous.fps }
+            ?: videoProfiles.firstOrNull { it.size.height == 720 && it.fps == 30 }
+            ?: videoProfiles.firstOrNull()
+        slowMotion = current.slowMotionProfile()
+        supportedModes = buildList {
+            add(CaptureMode.PHOTO)
+            if (videoProfiles.isNotEmpty()) {
+                add(CaptureMode.VIDEO)
+                add(CaptureMode.TIME_LAPSE)
+            }
+            if (slowMotion != null) add(CaptureMode.SLOW_MO)
+            if (!current.front && panorama.available) add(CaptureMode.PANORAMA)
+            if (Build.VERSION.SDK_INT >= 31 && current.physicalId == null && current.initialZoom == 1f) {
+                addAll(runCatching {
+                    val info = manager.getCameraExtensionCharacteristics(current.deviceId)
+                    listOf(CaptureMode.PORTRAIT, CaptureMode.NIGHT, CaptureMode.HDR).filter { candidate ->
+                        val extension = requireNotNull(candidate.extension)
+                        extension in info.supportedExtensions &&
+                            info.getExtensionSupportedSizes(extension, ImageFormat.JPEG).isNotEmpty() &&
+                            info.getExtensionSupportedSizes(extension, SurfaceTexture::class.java).isNotEmpty()
+                    }
+                }.getOrDefault(emptyList()))
+            }
+        }
+    }
+
+    private fun resetFocus() {
+        meteringRegion = null
+        focusPoint = null
+        focusLocked = false
+        exposure = 0
+    }
+
+    private fun focusAt(x: Float, y: Float, lock: Boolean) {
+        val current = lens ?: return
+        val view = texture ?: return
+        if (state != CameraState.READY || !focusAvailable) return
+        val size = previewSize ?: return
+        val frame = previewFrame(view, current) ?: return
+        if (abs(x - view.width / 2f) > frame.width / 2 || abs(y - view.height / 2f) > frame.height / 2) return
+        val placement = previewPlacement(view, size, current) ?: return
+        val horizontal = ((x - (view.width - placement.width) / 2) / placement.width).coerceIn(0f, 1f)
+        val vertical = ((y - (view.height - placement.height) / 2) / placement.height).coerceIn(0f, 1f)
+        val u = if (current.front) 1 - horizontal else horizontal
+        val (sensorX, sensorY) = when (current.sensorOrientation) {
+            90 -> vertical to (1 - u)
+            180 -> (1 - u) to (1 - vertical)
+            270 -> (1 - vertical) to u
+            else -> u to vertical
+        }
+        val sensor = current.characteristics[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE] ?: return
+        val bounds = if (current.zoomRatios == null && zoom > 1f) {
+            val halfWidth = (sensor.width() / zoom / 2).toInt()
+            val halfHeight = (sensor.height() / zoom / 2).toInt()
+            Rect(sensor.centerX() - halfWidth, sensor.centerY() - halfHeight,
+                sensor.centerX() + halfWidth, sensor.centerY() + halfHeight)
+        } else sensor
+        val width = maxOf(bounds.width() / 10, 1)
+        val height = maxOf(bounds.height() / 10, 1)
+        val left = (bounds.left + bounds.width() * sensorX - width / 2).roundToInt()
+            .coerceIn(bounds.left, bounds.right - width)
+        val top = (bounds.top + bounds.height() * sensorY - height / 2).roundToInt()
+            .coerceIn(bounds.top, bounds.bottom - height)
+        meteringRegion = MeteringRectangle(left, top, width, height, MeteringRectangle.METERING_WEIGHT_MAX)
+        focusLocked = lock
+        focusPoint = PointF(x / view.width, y / view.height)
         val builder = repeating ?: return
+        val target = session ?: return
+        try {
+            applyControls(builder, video = mode.video)
+            if (hasAutoFocus(current)) {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                target.capture(builder.build(), null, handler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                target.capture(builder.build(), null, handler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            }
+            refreshRepeating()
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not adjust focus", error)
+        }
+    }
+
+    private fun refreshRepeating() {
+        val builder = repeating ?: return
+        val target = session ?: return
         runCatching {
-            applyZoom(builder)
-            session?.setRepeatingRequest(builder.build(), null, handler)
-        }.onFailure { Log.w(TAG, "Could not update zoom", it) }
+            applyControls(builder, video = state == CameraState.RECORDING || mode.video)
+            val request = builder.build()
+            val fast = highSpeed
+            if (fast != null) {
+                fast.setRepeatingBurst(fast.createHighSpeedRequestList(request), null, handler)
+            } else {
+                target.setRepeatingRequest(request, null, handler)
+            }
+        }.onFailure { Log.w(TAG, "Could not update camera controls", it) }
     }
 
     fun takePhoto() {
-        if (state != CameraState.READY || mode != CaptureMode.PHOTO) return
+        if (mode == CaptureMode.PANORAMA && panorama.active) {
+            panorama.cancel()
+            return
+        }
+        if (state != CameraState.READY || mode.video) return
+        if (countdown > 0) {
+            cancelCountdown()
+            return
+        }
+        if (mode == CaptureMode.PANORAMA) {
+            panorama.start()
+            return
+        }
+        if (timer == 0) {
+            capturePhoto()
+            return
+        }
+        countdown = timer
+        val tick = object : Runnable {
+            override fun run() {
+                countdown--
+                if (countdown == 0) {
+                    countdownTask = null
+                    capturePhoto()
+                } else handler.postDelayed(this, 1_000)
+            }
+        }
+        countdownTask = tick
+        handler.postDelayed(tick, 1_000)
+    }
+
+    private fun capturePhoto() {
+        if (state != CameraState.READY || mode.video) return
+        if (Build.VERSION.SDK_INT >= 31 && extensionSession != null) {
+            captureExtensionPhoto()
+            return
+        }
         val device = camera ?: return
         val captureSession = session ?: return
         val output = reader ?: return
         val current = lens ?: return
+        beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else captureOrientation())
+        if (hasFlash && flash != PhotoFlash.OFF && mode != CaptureMode.PANORAMA &&
+            current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
+        ) {
+            prepareFlash(captureSession) { submitPhoto(device, current, captureSession, output) }
+        } else submitPhoto(device, current, captureSession, output)
+    }
+
+    private fun flashAeMode(): Int = when (flash) {
+        PhotoFlash.OFF -> CaptureRequest.CONTROL_AE_MODE_ON
+        PhotoFlash.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+        PhotoFlash.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+    }
+
+    private fun beginPhoto(orientation: Int) {
+        photoOrientation = orientation
         state = CameraState.TAKING_PHOTO
+        val token = generation
+        val timeout = Runnable {
+            if (generation == token && state == CameraState.TAKING_PHOTO) {
+                panorama.cancel()
+                configurePreview()
+                report("The camera didn’t finish taking the photo.")
+            }
+        }
+        photoTimeout = timeout
+        handler.postDelayed(timeout, if (mode.extension != null) 20_000 else 8_000)
+    }
+
+    private fun clearPhoto() {
+        photoOrientation = null
+        photoTimeout?.let(handler::removeCallbacks)
+        photoTimeout = null
+    }
+
+    private fun hasAutoFocus(current: Lens): Boolean =
+        current.characteristics[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES]
+            ?.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) == true
+
+    private fun prepareFlash(target: CameraCaptureSession, capture: () -> Unit) {
+        val builder = repeating
+        if (builder == null || focusLocked) {
+            capture()
+            return
+        }
+        val token = generation
+        val finish = Runnable {
+            if (token == generation && flashDecision != null) {
+                flashDecision?.let(handler::removeCallbacks)
+                flashDecision = null
+                refreshRepeating()
+                capture()
+            }
+        }
+        flashDecision = finish
+        var sawPrecapture = false
+        var completed = 0
+        val callback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+            ) {
+                val ae = result[CaptureResult.CONTROL_AE_STATE]
+                if (ae == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) sawPrecapture = true
+                completed++
+                if (ae != CaptureResult.CONTROL_AE_STATE_PRECAPTURE &&
+                    (sawPrecapture || completed > 4 && ae == CaptureResult.CONTROL_AE_STATE_CONVERGED)
+                ) finish.run()
+            }
+        }
+        try {
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            val request = builder.build()
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+            target.capture(request, callback, handler)
+            target.setRepeatingRequest(builder.build(), callback, handler)
+            handler.postDelayed(finish, 900)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not meter the flash", error)
+            finish.run()
+        }
+    }
+
+    @RequiresApi(31)
+    private fun configureExtension(device: CameraDevice) {
+        val current = lens ?: return
+        val kind = requireNotNull(mode.extension)
+        val info = manager.getCameraExtensionCharacteristics(current.deviceId)
+        val jpeg = requireNotNull(info.getExtensionSupportedSizes(kind, ImageFormat.JPEG).maxByOrNull(Size::area))
+        val size = choosePreviewSize(info.getExtensionSupportedSizes(kind, SurfaceTexture::class.java).toTypedArray(), jpeg)
+        val output = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2)
+        reader = output
+        output.setOnImageAvailableListener(::onImage, handler)
+        val surface = createPreviewSurface(size)
+        val token = generation
+        val executor = activity.mainExecutor
+        val callback = object : CameraExtensionSession.StateCallback() {
+            override fun onConfigured(configured: CameraExtensionSession) {
+                if (token != generation || !active) {
+                    configured.close()
+                    return
+                }
+                extensionSession = configured
+                try {
+                    val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        addTarget(surface)
+                    }.build()
+                    configured.setRepeatingRequest(request, executor, object : CameraExtensionSession.ExtensionCaptureCallback() {})
+                    state = CameraState.READY
+                } catch (error: Exception) {
+                    closeStreams()
+                    fail("This camera mode couldn’t start on the selected lens.", error)
+                }
+            }
+            override fun onConfigureFailed(configured: CameraExtensionSession) {
+                configured.close()
+                if (token == generation) {
+                    closeStreams()
+                    fail("This camera mode couldn’t start on the selected lens.")
+                }
+            }
+        }
+        device.createExtensionSession(ExtensionSessionConfiguration(
+            kind, listOf(OutputConfiguration(surface), OutputConfiguration(output.surface)), executor, callback,
+        ))
+    }
+
+    @RequiresApi(31)
+    private fun captureExtensionPhoto() {
+        val target = extensionSession ?: return
+        val device = camera ?: return
+        val output = reader ?: return
+        val current = lens ?: return
+        val extension = mode.extension ?: return
+        val token = generation
+        beginPhoto(captureOrientation())
+        fun failed(error: Exception? = null) {
+            if (token != generation || state != CameraState.TAKING_PHOTO) return
+            clearPhoto()
+            state = CameraState.READY
+            report("Couldn’t take the photo.", error)
+        }
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            builder.addTarget(output.surface)
+            if (Build.VERSION.SDK_INT >= 33 && CaptureRequest.JPEG_ORIENTATION in
+                manager.getCameraExtensionCharacteristics(current.deviceId).getAvailableCaptureRequestKeys(extension)
+            ) builder.set(CaptureRequest.JPEG_ORIENTATION, 0)
+            target.capture(builder.build(), activity.mainExecutor, object : CameraExtensionSession.ExtensionCaptureCallback() {
+                override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) = failed()
+                override fun onCaptureSequenceAborted(session: CameraExtensionSession, sequenceId: Int) = failed()
+            })
+        } catch (error: Exception) {
+            failed(error)
+        }
+    }
+
+    private fun submitPhoto(device: CameraDevice, current: Lens, captureSession: CameraCaptureSession, output: ImageReader) {
         try {
             val request = captureBuilder(device, current, CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(output.surface)
                 applyControls(this, video = false)
-                set(CaptureRequest.JPEG_ORIENTATION, captureOrientation())
+                // Encode in sensor orientation so we can write the display rotation ourselves.
+                set(CaptureRequest.JPEG_ORIENTATION, 0)
+                if (hasFlash && flash == PhotoFlash.ON &&
+                    current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]
+                        ?.contains(CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH) != true &&
+                    mode != CaptureMode.PANORAMA
+                ) set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
             }.build()
             captureSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(
@@ -208,27 +690,35 @@ internal class CameraSession(
                 ) = photoFailed(session)
             }, handler)
         } catch (error: Exception) {
+            clearPhoto()
             state = CameraState.READY
+            if (mode == CaptureMode.PANORAMA) panorama.cancel()
             report("Couldn’t take the photo.", error)
         }
     }
 
     private fun photoFailed(captureSession: CameraCaptureSession) {
         if (captureSession != session || state != CameraState.TAKING_PHOTO) return
+        clearPhoto()
         state = CameraState.READY
+        if (mode == CaptureMode.PANORAMA) panorama.cancel()
         report("Couldn’t take the photo.")
     }
 
     fun startVideo(withAudio: Boolean) {
-        if (state != CameraState.READY) return
+        if (state != CameraState.READY || (!mode.video && mode != CaptureMode.PHOTO)) return
+        cancelCountdown()
+        val profile = if (mode == CaptureMode.SLOW_MO) slowMotion else videoProfile
+        val speed = mode == CaptureMode.SLOW_MO
+        val lapse = mode == CaptureMode.TIME_LAPSE
+        val audio = withAudio && acceptsAudio
         val device = camera ?: return
         val current = lens ?: return
-        val videoSize = current.characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
-            ?.getOutputSizes(MediaRecorder::class.java)?.let { sizes -> chooseVideoSize(sizes) }
-        if (videoSize == null) {
+        if (profile == null) {
             report("Video is unavailable on this lens.")
             return
         }
+        val videoSize = profile.size
         state = CameraState.STARTING_VIDEO
         closeStreams()
         try {
@@ -245,13 +735,16 @@ internal class CameraSession(
                     }
                 }
                 mediaRecorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-                if (withAudio) mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+                if (audio) mediaRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
                 mediaRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 mediaRecorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                 mediaRecorder.setVideoSize(videoSize.width, videoSize.height)
-                mediaRecorder.setVideoFrameRate(30)
-                mediaRecorder.setVideoEncodingBitRate(8_000_000)
-                if (withAudio) {
+                val playbackFps = if (speed || lapse) 30 else profile.fps
+                if (speed) mediaRecorder.setCaptureRate(profile.fps.toDouble())
+                if (lapse) mediaRecorder.setCaptureRate(2.0)
+                mediaRecorder.setVideoFrameRate(playbackFps)
+                mediaRecorder.setVideoEncodingBitRate((videoSize.area() * playbackFps / 5).toInt().coerceIn(4_000_000, 45_000_000))
+                if (audio) {
                     mediaRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                     mediaRecorder.setAudioSamplingRate(48_000)
                     mediaRecorder.setAudioEncodingBitRate(128_000)
@@ -264,6 +757,7 @@ internal class CameraSession(
             configure(
                 device, current, videoSize, listOf(mediaRecorder.surface), CameraDevice.TEMPLATE_RECORD,
                 "Couldn’t start recording.",
+                profile = profile, constrained = speed,
                 onFailure = { finishRecording(save = false, restorePreview = true) },
             ) {
                 mediaRecorder.start()
@@ -304,12 +798,11 @@ internal class CameraSession(
         val capture = pendingVideo ?: return
         pendingVideo = null
         try {
-            if (publish) {
-                store.publish(capture)
-                didSave(capture)
-            } else {
-                store.discard(capture)
-            }
+            if (publish) io.execute {
+                runCatching { store.saveVideo(capture) }
+                    .onSuccess { handler.post { didSave(capture) } }
+                    .onFailure { error -> handler.post { report("Couldn’t save the video.", error) } }
+            } else store.discard(capture)
         } catch (error: Exception) {
             runCatching { store.discard(capture) }
             report("Couldn’t save the video.", error)
@@ -332,7 +825,9 @@ internal class CameraSession(
                 fail("No usable camera found.")
                 return
             }
+            if (lens == null || videoProfiles.isEmpty()) refreshCapabilities(current)
             lens = current
+            if (mode !in supportedModes) mode = CaptureMode.PHOTO
             val token = generation
             manager.openCamera(current.deviceId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -367,10 +862,16 @@ internal class CameraSession(
         state = CameraState.LOADING
         try {
             val map = requireNotNull(current.characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP])
+            if (Build.VERSION.SDK_INT >= 31 && mode.extension != null) {
+                configureExtension(device)
+                return
+            }
             val extraOutputs: List<Surface>
             val targetSize: Size
-            if (mode == CaptureMode.PHOTO) {
-                val jpeg = requireNotNull(map.getOutputSizes(ImageFormat.JPEG).maxByOrNull(Size::area))
+            if (!mode.video) {
+                val jpeg = requireNotNull(map.getOutputSizes(ImageFormat.JPEG)
+                    .filter { mode != CaptureMode.PANORAMA || it.width <= 4096 }
+                    .maxByOrNull(Size::area))
                 val output = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2)
                 reader = output
                 output.setOnImageAvailableListener(::onImage, handler)
@@ -378,7 +879,7 @@ internal class CameraSession(
                 targetSize = jpeg
             } else {
                 extraOutputs = emptyList()
-                targetSize = map.getOutputSizes(MediaRecorder::class.java)?.let(::chooseVideoSize)
+                targetSize = (if (mode == CaptureMode.SLOW_MO) slowMotion else videoProfile)?.size
                     ?: Size(1280, 720)
             }
             configure(device, current, targetSize, extraOutputs, CameraDevice.TEMPLATE_PREVIEW,
@@ -400,23 +901,20 @@ internal class CameraSession(
         extraOutputs: List<Surface>,
         template: Int,
         errorMessage: String,
+        profile: VideoProfile? = null,
+        constrained: Boolean = false,
         onFailure: () -> Unit,
         onReady: () -> Unit,
     ) {
         val sizes = current.characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
             ?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
-        val size = choosePreviewSize(sizes, targetSize)
-        val surfaceTexture = requireNotNull(texture?.surfaceTexture)
-        surfaceTexture.setDefaultBufferSize(size.width, size.height)
-        val surface = Surface(surfaceTexture)
-        preview = surface
-        previewSize = size
-        updateTransform()
+        val size = if (constrained) targetSize else choosePreviewSize(sizes, targetSize)
+        val surface = createPreviewSurface(size)
         val outputs = listOf(surface) + extraOutputs
         val video = template == CameraDevice.TEMPLATE_RECORD
         val token = generation
         val configuration = SessionConfiguration(
-            SessionConfiguration.SESSION_REGULAR,
+            if (constrained) SessionConfiguration.SESSION_HIGH_SPEED else SessionConfiguration.SESSION_REGULAR,
             outputs.map { output ->
                 OutputConfiguration(output).apply { current.physicalId?.let(::setPhysicalCameraId) }
             },
@@ -433,9 +931,16 @@ internal class CameraSession(
                             addTarget(surface)
                             if (video) extraOutputs.forEach(::addTarget)
                             applyControls(this, video)
+                            profile?.range?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                         }
                         repeating = builder
-                        configured.setRepeatingRequest(builder.build(), null, handler)
+                        if (constrained) {
+                            val fast = configured as CameraConstrainedHighSpeedCaptureSession
+                            highSpeed = fast
+                            fast.setRepeatingBurst(fast.createHighSpeedRequestList(builder.build()), null, handler)
+                        } else {
+                            configured.setRepeatingRequest(builder.build(), null, handler)
+                        }
                         onReady()
                     } catch (error: Exception) {
                         onFailure()
@@ -468,10 +973,35 @@ internal class CameraSession(
         val current = lens ?: return
         val focus = if (video) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
             else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        if (current.characteristics[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES]
+        if (meteringRegion != null && hasAutoFocus(current)) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+        } else if (current.characteristics[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES]
                 ?.contains(focus) == true
         ) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, focus)
+        }
+        val region = meteringRegion
+        if ((current.characteristics[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0) > 0) {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, region?.let { arrayOf(it) })
+        }
+        if ((current.characteristics[CameraCharacteristics.CONTROL_MAX_REGIONS_AE] ?: 0) > 0) {
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, region?.let { arrayOf(it) })
+        }
+        if (current.characteristics[CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE] == true) {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, focusLocked)
+        }
+        if (exposureRange?.let { it.lower != it.upper } == true) {
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposure)
+        }
+        if (hasFlash) {
+            val wanted = if (video || mode == CaptureMode.PANORAMA) CaptureRequest.CONTROL_AE_MODE_ON else flashAeMode()
+            val available = current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]
+            if (available?.contains(wanted) == true) builder.set(CaptureRequest.CONTROL_AE_MODE, wanted)
+            else if (available?.contains(CaptureRequest.CONTROL_AE_MODE_ON) == true) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            builder.set(CaptureRequest.FLASH_MODE, if (video && torch) CaptureRequest.FLASH_MODE_TORCH
+                else CaptureRequest.FLASH_MODE_OFF)
         }
         applyZoom(builder)
     }
@@ -503,9 +1033,16 @@ internal class CameraSession(
             val buffer = image.planes.first().buffer
             ByteArray(buffer.remaining()).also(buffer::get)
         } ?: return
+        val orientation = photoOrientation ?: return
+        clearPhoto()
         if (state == CameraState.TAKING_PHOTO) state = CameraState.READY
+        if (mode == CaptureMode.PANORAMA) {
+            panorama.add(jpeg)
+            return
+        }
+        val selectedAspect = aspect
         io.execute {
-            runCatching { store.savePhoto(jpeg) }
+            runCatching { store.savePhoto(cropPhoto(jpeg, selectedAspect), orientation) }
                 .onSuccess { capture -> handler.post { didSave(capture) } }
                 .onFailure { error -> handler.post { report("Couldn’t save the photo.", error) } }
         }
@@ -518,38 +1055,56 @@ internal class CameraSession(
 
     private fun captureOrientation(): Int {
         val current = lens ?: return 0
+        val orientation = deviceOrientation()
         val offset = if (current.front) -orientation else orientation
         return (current.sensorOrientation + offset + 360) % 360
     }
 
-    fun updateTransform() {
+    private fun createPreviewSurface(size: Size): Surface {
+        val surfaceTexture = requireNotNull(texture?.surfaceTexture)
+        surfaceTexture.setDefaultBufferSize(size.width, size.height)
+        val surface = Surface(surfaceTexture)
+        preview = surface
+        previewSize = size
+        updateTransform()
+        return surface
+    }
+
+    private fun previewFrame(view: TextureView, current: Lens): SizeF? {
+        val width = view.width.toFloat()
+        val height = view.height.toFloat()
+        if (width == 0f || height == 0f) return null
+        val ratio = if (current.sensorOrientation % 180 != 0) 1f / previewAspect else previewAspect
+        return SizeF(min(width, height * ratio), min(height, width / ratio))
+    }
+
+    private fun previewPlacement(view: TextureView, size: Size, current: Lens): SizeF? {
+        val frame = previewFrame(view, current) ?: return null
+        val rotated = current.sensorOrientation % 180 != 0
+        val streamWidth = if (rotated) size.height else size.width
+        val streamHeight = if (rotated) size.width else size.height
+        val scale = max(frame.width / streamWidth, frame.height / streamHeight)
+        return SizeF(streamWidth * scale, streamHeight * scale)
+    }
+
+    private fun updateTransform() {
         val view = texture ?: return
         val size = previewSize ?: return
         val current = lens ?: return
+        val frame = previewFrame(view, current) ?: return
+        val placement = previewPlacement(view, size, current) ?: return
         val width = view.width.toFloat()
         val height = view.height.toFloat()
-        if (width == 0f || height == 0f) return
-        val rotation = when (view.display?.rotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-        // TextureView incorporates the sensor orientation. Account for display rotation and fit
-        // the rotated stream's aspect ratio inside the view.
-        val sensorSwapped = current.sensorOrientation % 180 != 0
-        val streamWidth = if (sensorSwapped) size.height else size.width
-        val streamHeight = if (sensorSwapped) size.width else size.height
-        val displaySwapped = rotation % 180 != 0
-        val scale = if (displaySwapped) min(height / streamWidth, width / streamHeight)
-            else min(width / streamWidth, height / streamHeight)
+        view.clipBounds = Rect(((width - frame.width) / 2).roundToInt(), ((height - frame.height) / 2).roundToInt(),
+            ((width + frame.width) / 2).roundToInt(), ((height + frame.height) / 2).roundToInt())
         view.setTransform(Matrix().apply {
-            setScale(streamWidth * scale / width, streamHeight * scale / height, width / 2, height / 2)
-            postRotate(-rotation.toFloat(), width / 2, height / 2)
+            setScale(placement.width / width, placement.height / height, width / 2, height / 2)
         })
     }
 
     private fun closeDevice() {
+        panorama.cancel()
+        cancelCountdown()
         finishRecording(save = true, restorePreview = false)
         closeStreams()
         camera?.close()
@@ -559,11 +1114,17 @@ internal class CameraSession(
 
     private fun closeStreams() {
         generation++
+        flashDecision?.let(handler::removeCallbacks)
+        flashDecision = null
         session?.close()
         session = null
+        highSpeed = null
+        if (Build.VERSION.SDK_INT >= 31) extensionSession?.close()
+        extensionSession = null
         repeating = null
         reader?.close()
         reader = null
+        clearPhoto()
         preview?.release()
         preview = null
         previewSize = null
@@ -591,11 +1152,6 @@ internal class CameraSession(
 }
 
 private fun Size.area(): Long = width.toLong() * height
-
-private fun chooseVideoSize(sizes: Array<Size>): Size? =
-    sizes.firstOrNull { it == Size(1280, 720) }
-        ?: sizes.filter { it.width <= 1920 && it.height <= 1080 }.maxByOrNull(Size::area)
-        ?: sizes.minByOrNull(Size::area)
 
 private fun choosePreviewSize(sizes: Array<out Size>, target: Size): Size {
     val choices = sizes.filter { it.width <= 1920 && it.height <= 1080 }.ifEmpty { sizes.toList() }

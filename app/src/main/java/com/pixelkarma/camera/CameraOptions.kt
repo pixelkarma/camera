@@ -1,0 +1,82 @@
+package com.pixelkarma.camera
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCharacteristics
+import android.media.MediaCodecList
+import android.media.MediaRecorder
+import android.util.Range
+import android.util.Size
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+internal enum class PhotoAspect(val label: String, val ratio: Float) {
+    STANDARD("4:3", 4f / 3), WIDE("16:9", 16f / 9), SQUARE("1:1", 1f)
+}
+
+internal enum class PhotoFlash(val label: String) { OFF("Off"), AUTO("Auto"), ON("On") }
+
+internal data class VideoProfile(val size: Size, val fps: Int, val range: Range<Int>?) {
+    val label: String get() = "${size.height}p · $fps fps"
+}
+
+internal fun Lens.videoProfiles(): List<VideoProfile> {
+    val map = characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP] ?: return emptyList()
+    val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        .filter { it.isEncoder && "video/avc" in it.supportedTypes }
+        .mapNotNull { runCatching { it.getCapabilitiesForType("video/avc").videoCapabilities }.getOrNull() }
+    val ranges = characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES].orEmpty()
+    val sizes = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+    val standard = sizes.filter { it in listOf(Size(1280, 720), Size(1920, 1080), Size(3840, 2160)) }
+        .ifEmpty { sizes.filter { it.width <= 1920 && it.height <= 1080 }.sortedByDescending { it.width }.take(1) }
+    return standard.sortedBy { it.height }.flatMap { size ->
+        val minDuration = map.getOutputMinFrameDuration(MediaRecorder::class.java, size)
+        listOf(30, 60).mapNotNull { fps ->
+            val range = ranges.filter { it.upper == fps }.maxByOrNull { it.lower }
+            val sensorSupports = (fps == 30 || range != null) &&
+                (minDuration == 0L || minDuration * fps <= 1_020_000_000L)
+            if (sensorSupports && encoders.any {
+                    runCatching { it.areSizeAndRateSupported(size.width, size.height, fps.toDouble()) }.getOrDefault(false)
+                }) VideoProfile(size, fps, range) else null
+        }
+    }
+}
+
+internal fun Lens.slowMotionProfile(): VideoProfile? {
+    if (physicalId != null || characteristics[CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES]
+            ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO) != true
+    ) return null
+    val map = characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP] ?: return null
+    return map.highSpeedVideoSizes.orEmpty()
+        .filter { it.width <= 1920 && it.height <= 1080 }
+        .flatMap { size ->
+            map.getHighSpeedVideoFpsRangesFor(size).orEmpty()
+                .filter { it.lower == it.upper && it.upper >= 120 }
+                .map { VideoProfile(size, it.upper, it) }
+        }.sortedWith(compareBy<VideoProfile> { it.fps }.thenByDescending { it.size.width })
+        .firstOrNull()
+}
+
+internal fun cropPhoto(jpeg: ByteArray, aspect: PhotoAspect): ByteArray {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+    require(bounds.outWidth > 0 && bounds.outHeight > 0)
+    val target = if (bounds.outWidth >= bounds.outHeight) aspect.ratio else 1f / aspect.ratio
+    if (abs(bounds.outWidth.toFloat() / bounds.outHeight - target) < 0.005f) return jpeg
+    val image = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
+    try {
+        val width = minOf(image.width, (image.height * target).roundToInt())
+        val height = minOf(image.height, (image.width / target).roundToInt())
+        val cropped = Bitmap.createBitmap(image, (image.width - width) / 2, (image.height - height) / 2, width, height)
+        try {
+            return ByteArrayOutputStream().also {
+                check(cropped.compress(Bitmap.CompressFormat.JPEG, 96, it))
+            }.toByteArray()
+        } finally {
+            if (cropped !== image) cropped.recycle()
+        }
+    } finally {
+        image.recycle()
+    }
+}
