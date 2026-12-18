@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -293,7 +292,7 @@ private fun LensControl(camera: CameraSession, enabled: Boolean, rotation: Float
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             camera.lenses.forEach { lens ->
                 val label = if (lens.front) "Front" else lens.name
-                ControlMenuItem(label, rotation, camera.displayLens == lens.name) {
+                ControlMenuItem(label, selected = camera.displayLens == lens.name) {
                     expanded = false
                     camera.selectLens(lens)
                 }
@@ -312,10 +311,8 @@ private fun ModeControl(camera: CameraSession, enabled: Boolean, rotation: Float
             Text(camera.mode.label, maxLines = 1)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.PORTRAIT, CaptureMode.PANORAMA,
-                CaptureMode.TIME_LAPSE, CaptureMode.SLOW_MO, CaptureMode.NIGHT, CaptureMode.HDR,
-            ).forEach { option ->
-                ControlMenuItem(option.label, rotation, option == camera.mode, option in camera.supportedModes) {
+            CaptureMode.entries.forEach { option ->
+                ControlMenuItem(option.label, selected = option == camera.mode, enabled = option in camera.supportedModes) {
                     expanded = false
                     camera.selectMode(option)
                 }
@@ -327,23 +324,20 @@ private fun ModeControl(camera: CameraSession, enabled: Boolean, rotation: Float
 @Composable
 private fun ControlMenuItem(
     label: String,
-    rotation: Float,
-    selected: Boolean = false,
+    selected: Boolean,
     enabled: Boolean = true,
     action: () -> Unit,
 ) {
-    val sideways = rotation.toInt() % 180 != 0
     DropdownMenuItem(
         enabled = enabled,
-        modifier = Modifier.heightIn(min = if (sideways) 112.dp else 48.dp),
+        modifier = Modifier.semantics { this.selected = selected },
         text = {
-            Box(Modifier.fillMaxWidth(), contentAlignment = if (sideways) Alignment.Center else Alignment.CenterStart) {
-                Text(label, Modifier.rotate(rotation), maxLines = 1,
-                    color = if (selected) Accent else MaterialTheme.colorScheme.onSurface.copy(
-                        alpha = if (enabled) 1f else 0.38f,
-                    ),
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
-            }
+            Text(
+                text = label,
+                maxLines = 1,
+                color = if (selected) Accent else Color.Unspecified,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            )
         },
         onClick = withCameraTick(action),
     )

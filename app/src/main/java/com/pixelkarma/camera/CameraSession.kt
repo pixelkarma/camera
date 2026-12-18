@@ -53,8 +53,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal enum class CaptureMode(val label: String, val video: Boolean = false) {
-    PHOTO("Photo"), VIDEO("Video", true), PORTRAIT("Portrait"), NIGHT("Night"), HDR("HDR"),
-    PANORAMA("Panorama"), TIME_LAPSE("Time-lapse", true), SLOW_MO("Slow-mo", true);
+    PHOTO("Photo"), VIDEO("Video", true), PORTRAIT("Portrait"), PANORAMA("Panorama"),
+    TIME_LAPSE("Time-lapse", true), SLOW_MO("Slow-mo", true), NIGHT("Night");
 
     val extension: Int?
         get() {
@@ -62,7 +62,6 @@ internal enum class CaptureMode(val label: String, val video: Boolean = false) {
             return when (this) {
                 PORTRAIT -> CameraExtensionCharacteristics.EXTENSION_BOKEH
                 NIGHT -> CameraExtensionCharacteristics.EXTENSION_NIGHT
-                HDR -> CameraExtensionCharacteristics.EXTENSION_HDR
                 else -> null
             }
         }
@@ -442,7 +441,7 @@ internal class CameraSession(
         nativeExtensions = if (Build.VERSION.SDK_INT >= 31 && current.physicalId == null && current.initialZoom == 1f) {
             runCatching {
                 val info = manager.getCameraExtensionCharacteristics(current.deviceId)
-                listOf(CaptureMode.PORTRAIT, CaptureMode.NIGHT, CaptureMode.HDR).filter { candidate ->
+                listOf(CaptureMode.PORTRAIT, CaptureMode.NIGHT).filter { candidate ->
                     val extension = requireNotNull(candidate.extension)
                     (candidate != CaptureMode.PORTRAIT || current.deviceId !in nativePortraitRejected) &&
                         extension in info.supportedExtensions &&

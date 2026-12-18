@@ -8,7 +8,7 @@ A minimal Kotlin and Material 3 camera for the PkLauncher app family. Android Ca
 - The mode button on the right lists all modes in one dropdown. Portrait uses the camera's portrait extension when available, with on-device person segmentation as a fallback. In Panorama, hold still for the first frame, then sweep slowly and keep the moving arrow on the line. Sweep up to 180°, or tap the shutter again to save a shorter shot.
 - Open the lower-left thumbnail to review this session's photos and videos. Swipe or use Previous and Next. Delete removes the capture from the session and from the system gallery after confirmation. To open the latest capture with Android's default viewer, go to Viewfinder settings and choose **Android default** under **Open thumbnail in**.
 - Android MediaStore adds photos to `Pictures/PkCamera` and videos to `Movies/PkCamera`. Video uses the microphone if allowed. Leaving the app ends an active recording.
-- The viewfinder stays in portrait while text controls rotate. Captures preserve display orientation and remove optional embedded device and lens metadata.
+- The viewfinder stays in portrait while text controls rotate. The mode and lens dropdowns stay upright. Captures preserve display orientation and remove optional embedded device and lens metadata.
 
 ## Build
 
