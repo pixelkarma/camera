@@ -1,0 +1,53 @@
+uniform shader preview;
+uniform int peaking;
+uniform float zebraThreshold;
+uniform float edgeStep;
+uniform float stripeWidth;
+uniform int grade;
+uniform float saturation;
+uniform float contrast;
+uniform float lift;
+uniform float3 tint;
+
+float luminance(float3 rgb) {
+    return floor(dot(rgb, float3(54.0, 183.0, 19.0)) / 256.0);
+}
+
+float adjacentLuminance(float2 position, float center) {
+    half4 sampleColor = preview.eval(position);
+    if (sampleColor.a < 0.01) return center;
+    return luminance(floor(float3(sampleColor.rgb) / float(sampleColor.a) * 255.0 + 0.5));
+}
+
+half4 main(float2 position) {
+    half4 source = preview.eval(position);
+    if (source.a < 0.01) return source;
+
+    // Match the 8-bit color transform used for the filter tiles and saved JPEGs.
+    float3 rgb = floor(float3(source.rgb) / float(source.a) * 255.0 + 0.5);
+    float luma = luminance(rgb);
+    if (grade != 0) {
+        rgb = clamp(luma + floor(((rgb - luma) * saturation + 128.0) / 256.0), 0.0, 255.0);
+        float3 midtone = 1.0 - abs(rgb - 127.5) / 127.5;
+        rgb = clamp(floor((rgb - 127.5) * contrast + 127.5 + lift + tint * midtone + 0.5), 0.0, 255.0);
+    }
+
+    if (peaking != 0) {
+        float left = adjacentLuminance(position - float2(edgeStep, 0.0), luma);
+        float right = adjacentLuminance(position + float2(edgeStep, 0.0), luma);
+        float up = adjacentLuminance(position - float2(0.0, edgeStep), luma);
+        float down = adjacentLuminance(position + float2(0.0, edgeStep), luma);
+        float gradient = abs(left - right) + abs(up - down);
+        float curvature = abs(4.0 * luma - left - right - up - down);
+        if (gradient >= 42.0 && curvature >= 28.0) {
+            rgb = mix(rgb, float3(255.0, 54.0, 108.0), 240.0 / 255.0);
+            return half4(half3(rgb / 255.0) * source.a, source.a);
+        }
+    }
+
+    if (luma >= zebraThreshold) {
+        float stripe = mod(floor((position.x + position.y) / stripeWidth), 2.0);
+        rgb = mix(rgb, float3(mix(16.0, 255.0, stripe)), 160.0 / 255.0);
+    }
+    return half4(half3(rgb / 255.0) * source.a, source.a);
+}

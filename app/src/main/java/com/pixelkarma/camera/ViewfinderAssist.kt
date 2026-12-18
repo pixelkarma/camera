@@ -1,7 +1,10 @@
 package com.pixelkarma.camera
 
 import android.graphics.Bitmap
+import android.graphics.Canvas as BitmapCanvas
 import android.graphics.Rect
+import android.os.Build
+import android.util.Log
 import android.util.Size
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +19,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -24,26 +29,53 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
-internal fun ViewfinderAssistOverlay(camera: CameraSession) {
-    val peaking = camera.focusPeaking
-    val zebraPercent = if (camera.zebra) camera.zebraThreshold else null
-    val previewVisible = camera.state == CameraState.READY || camera.state == CameraState.RECORDING ||
-        camera.state == CameraState.TAKING_PHOTO
-    if ((!peaking && zebraPercent == null) || !previewVisible) return
+internal fun CameraViewfinder(camera: CameraSession, showEffects: Boolean) {
+    val state = camera.state
+    val live = showEffects && (state == CameraState.READY || state == CameraState.RECORDING ||
+        state == CameraState.TAKING_PHOTO)
+    val effects = ViewfinderEffects(
+        peaking = live && camera.focusPeaking,
+        zebraPercent = if (live && camera.zebra) camera.zebraThreshold else null,
+        filter = if (live && state != CameraState.RECORDING && !camera.mode.video) camera.photoFilter else PhotoFilter.ORIGINAL,
+    )
+    var useSoftware by remember { mutableStateOf(Build.VERSION.SDK_INT < 33) }
+    val renderer = if (Build.VERSION.SDK_INT >= 33) remember { GpuViewfinder() } else null
+    AndroidView(
+        factory = { camera.previewView() },
+        modifier = Modifier.fillMaxSize(),
+        update = { view ->
+            if (Build.VERSION.SDK_INT >= 33 && renderer != null && !useSoftware) {
+                runCatching { renderer.update(view, effects) }.onFailure { error ->
+                    Log.w("PkCamera", "Could not apply GPU viewfinder effects", error)
+                    view.setRenderEffect(null)
+                    useSoftware = true
+                }
+            }
+        },
+    )
+    if (useSoftware && effects.enabled) SampledViewfinderOverlay(camera, effects)
+}
 
-    var overlay by remember(camera, peaking, zebraPercent) { mutableStateOf<ViewfinderAssistFrame?>(null) }
-    LaunchedEffect(camera, peaking, zebraPercent) {
+internal data class ViewfinderEffects(val peaking: Boolean, val zebraPercent: Int?, val filter: PhotoFilter) {
+    val hasGuides: Boolean get() = peaking || zebraPercent != null
+    val enabled: Boolean get() = hasGuides || filter != PhotoFilter.ORIGINAL
+}
+
+@Composable
+private fun SampledViewfinderOverlay(camera: CameraSession, effects: ViewfinderEffects) {
+    var overlay by remember(camera, effects) { mutableStateOf<ViewfinderAssistFrame?>(null) }
+    LaunchedEffect(camera, effects) {
         while (isActive) {
             if (camera.state != CameraState.TAKING_PHOTO) {
-                overlay = camera.sampleViewfinder()?.let { frame ->
+                overlay = camera.sampleViewfinder(maximumEdge = 360)?.let { frame ->
                     try {
-                        withContext(Dispatchers.Default) { frame.highlight(peaking, zebraPercent) }
+                        withContext(Dispatchers.Default) { frame.render(effects) }
                     } finally {
                         frame.bitmap.recycle()
                     }
                 }?.takeIf(camera::isCurrentViewfinderFrame)
             }
-            delay(125)
+            delay(42)
         }
     }
     Canvas(Modifier.fillMaxSize()) {
@@ -70,13 +102,30 @@ internal data class ViewfinderAssistFrame(
     val viewSize: Size,
     val generation: Int,
 ) {
-    fun highlight(peaking: Boolean, zebraPercent: Int?): ViewfinderAssistFrame {
+    fun render(effects: ViewfinderEffects): ViewfinderAssistFrame {
         val width = bitmap.width
         val height = bitmap.height
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        paintViewfinderHighlights(pixels, width, height, peaking, zebraPercent)
-        return copy(bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888))
+        if (effects.filter == PhotoFilter.ORIGINAL) {
+            paintViewfinderHighlights(pixels, width, height, effects.peaking, effects.zebraPercent)
+            return copy(bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888))
+        }
+        val marks = if (effects.hasGuides) pixels.copyOf().also {
+            paintViewfinderHighlights(it, width, height, effects.peaking, effects.zebraPercent)
+        } else null
+        effects.filter.apply(pixels)
+        val result = createBitmap(width, height)
+        result.setPixels(pixels, 0, width, 0, 0, width, height)
+        if (marks != null) {
+            val guides = Bitmap.createBitmap(marks, width, height, Bitmap.Config.ARGB_8888)
+            try {
+                BitmapCanvas(result).drawBitmap(guides, 0f, 0f, null)
+            } finally {
+                guides.recycle()
+            }
+        }
+        return copy(bitmap = result)
     }
 }
 
@@ -98,7 +147,7 @@ internal fun paintViewfinderHighlights(
         val blue = pixel and 255
         (54 * red + 183 * green + 19 * blue) shr 8
     }
-    val zebraThreshold = zebraPercent?.let { (it * 255 + 99) / 100 } ?: 256
+    val zebraThreshold = zebraLumaThreshold(zebraPercent)
     for (y in 0 until height) {
         for (x in 0 until width) {
             val index = y * width + x
@@ -114,6 +163,8 @@ internal fun paintViewfinderHighlights(
         }
     }
 }
+
+internal fun zebraLumaThreshold(percent: Int?): Int = percent?.let { (it * 255 + 99) / 100 } ?: 256
 
 private fun isSharpEdge(center: Int, left: Int, right: Int, up: Int, down: Int): Boolean {
     // Require a strong gradient and a sharp change in slope, which rejects smooth transitions.

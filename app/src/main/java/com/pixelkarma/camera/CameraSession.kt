@@ -1421,14 +1421,14 @@ internal class CameraSession(
         return SizeF(streamWidth * scale, streamHeight * scale)
     }
 
-    fun sampleViewfinder(): ViewfinderAssistFrame? {
+    fun sampleViewfinder(maximumEdge: Int = 480): ViewfinderAssistFrame? {
         if (!active || reviewing || (state != CameraState.READY && state != CameraState.RECORDING)) return null
         val view = texture?.takeIf { it.isAvailable } ?: return null
         val size = previewSize ?: return null
         val current = lens ?: return null
         val clip = view.clipBounds ?: return null
         val placement = previewPlacement(view, size, current) ?: return null
-        val scale = min(1f, 480f / max(placement.width, placement.height))
+        val scale = min(1f, maximumEdge / max(placement.width, placement.height))
         val bitmap = try {
             view.getBitmap(
                 (placement.width * scale).roundToInt().coerceAtLeast(1),

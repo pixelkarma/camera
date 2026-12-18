@@ -84,7 +84,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -176,8 +175,7 @@ internal fun CameraScreen(
     }
 
     Box(Modifier.fillMaxSize().background(Background)) {
-        AndroidView(factory = { camera.previewView() }, modifier = Modifier.fillMaxSize())
-        if (!showCaptures) ViewfinderAssistOverlay(camera)
+        CameraViewfinder(camera, showEffects = !showCaptures)
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = shutterLight.value }.background(Color.White))
         ViewfinderGuides(camera, tilt, levelMovementAt)
         if (focus != null && camera.focusAvailable && (ready || showPhotoControls)) FocusControls(camera, rotation)

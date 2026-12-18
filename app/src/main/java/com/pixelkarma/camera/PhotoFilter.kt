@@ -6,12 +6,12 @@ import kotlin.math.roundToInt
 
 internal enum class PhotoFilter(
     val label: String,
-    private val saturation: Int = 256,
-    contrast: Float = 1f,
-    lift: Int = 0,
-    redShift: Int = 0,
-    greenShift: Int = 0,
-    blueShift: Int = 0,
+    val saturation: Int = 256,
+    val contrast: Float = 1f,
+    val lift: Int = 0,
+    val redShift: Int = 0,
+    val greenShift: Int = 0,
+    val blueShift: Int = 0,
 ) {
     ORIGINAL("Original"),
     WARM("Warm", contrast = 1.04f, redShift = 11, greenShift = 3, blueShift = -11),
