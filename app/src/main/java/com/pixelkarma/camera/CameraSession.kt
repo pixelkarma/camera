@@ -104,7 +104,7 @@ internal class CameraSession(
     private data class StillCapture(
         val orientation: Int, val aspect: PhotoAspect, val filter: PhotoFilter, val quality: JpegQuality,
     )
-    private class RawCapture(val characteristics: CameraCharacteristics, val zoom: Float) {
+    private class RawCapture(val characteristics: CameraCharacteristics, val zoom: Float, val singleFile: Boolean) {
         var jpeg: ByteArray? = null
         var jpegTimestamp = 0L
         var image: Image? = null
@@ -148,7 +148,7 @@ internal class CameraSession(
     private var focusAttempt: FocusAttempt? = null
     private var focusTimeout: Runnable? = null
     private var waitForFocus: (() -> Unit)? = null
-    private var activePhysicalId: String? = null
+    private var activePhysicalId by mutableStateOf<String?>(null)
     private var correctionMode: Int? = null
     var tapFocusStatus by mutableStateOf(TapFocusStatus.IDLE)
         private set
@@ -241,13 +241,22 @@ internal class CameraSession(
     var recordingStart by mutableLongStateOf(0L)
         private set
 
-    val displayLens: String
+    val selectedLens: Lens?
         get() = lens?.let { current ->
             lenses.firstOrNull {
                 it.deviceId == current.deviceId && it.physicalId == current.physicalId &&
                     if (zoom < 0.95f) it.initialZoom < 0.95f else it.initialZoom >= 0.95f
-            }?.name ?: current.name
-        } ?: "Camera"
+            } ?: current
+        }
+
+    val displayLens: String
+        get() {
+            val selected = selectedLens ?: return "Camera"
+            val physical = activePhysicalId
+            return if (!selected.front && selected.physicalId == null && physical != null) {
+                selected.physicalNames[physical] ?: cameraDeviceName(physical)
+            } else selected.name
+        }
 
     // Focus also has a center action in the viewfinder controls.
     @SuppressLint("ClickableViewAccessibility")
@@ -363,7 +372,7 @@ internal class CameraSession(
         if (state == CameraState.READY && next.deviceId == current?.deviceId &&
             next.physicalId == current.physicalId && mode == previousMode && nativeExtension == null && extensionSession == null &&
             (!mode.video || previousProfile == videoProfile) &&
-            ((rawReader != null) == (rawAvailable && photoOutput == PhotoOutput.JPEG_AND_DNG))
+            ((rawReader != null) == (rawAvailable && photoOutput.includesDng))
         ) {
             zoom = next.initialZoom
             refreshRepeating()
@@ -419,9 +428,10 @@ internal class CameraSession(
 
     fun choosePhotoOutput(output: PhotoOutput) {
         if ((state != CameraState.READY && state != CameraState.RECORDING) || output == photoOutput) return
+        val needsRawStream = output.includesDng != photoOutput.includesDng
         photoOutput = output
         settings.edit { putString("photo_output", output.name) }
-        if (state == CameraState.READY && rawAvailable) {
+        if (state == CameraState.READY && rawAvailable && needsRawStream) {
             cancelCountdown()
             resetFocus()
             configurePreview()
@@ -752,7 +762,7 @@ internal class CameraSession(
         val output = reader ?: return
         val current = lens ?: return
         beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else orientation)
-        if (rawReader != null) rawCapture = RawCapture(current.characteristics, zoom)
+        if (rawReader != null) rawCapture = RawCapture(current.characteristics, zoom, photoOutput == PhotoOutput.DNG)
         val capture = {
             if (hasFlash && flash && mode != CaptureMode.PANORAMA &&
                 current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
@@ -989,6 +999,10 @@ internal class CameraSession(
     private fun rawBufferLost(captureSession: CameraCaptureSession, attempt: Runnable) {
         if (captureSession != session || photoTimeout !== attempt) return
         rawCapture?.let {
+            if (it.singleFile) {
+                photoFailed(captureSession, attempt)
+                return
+            }
             it.rawLost = true
             finishRawPhoto()
         }
@@ -1212,7 +1226,7 @@ internal class CameraSession(
         val device = camera ?: return
         val current = lens ?: return
         state = CameraState.LOADING
-        val rawSize = if (mode == CaptureMode.PHOTO && photoOutput == PhotoOutput.JPEG_AND_DNG) current.rawSize() else null
+        val rawSize = if (mode == CaptureMode.PHOTO && photoOutput.includesDng) current.rawSize() else null
         fun fallBackToJpeg(): Boolean {
             if (rawSize == null) return false
             rawRejected = rawRejected + current.deviceId
@@ -1507,7 +1521,7 @@ internal class CameraSession(
         val metadata = pending.result
         val timestamp = metadata?.get(CaptureResult.SENSOR_TIMESTAMP)
         val raw = pending.image?.takeIf { it.timestamp == timestamp && pending.jpegTimestamp == timestamp }
-        if (raw == null && !allowJpegOnly && !pending.rawLost) return false
+        if (raw == null && (pending.singleFile || (!allowJpegOnly && !pending.rawLost))) return false
         if (raw != null) pending.image = null
         clearPhoto()
         val token = generation
@@ -1516,31 +1530,35 @@ internal class CameraSession(
             var rawError: Throwable? = null
             val result = runCatching {
                 val rendered = processPhotoJpeg(jpeg, photo.aspect, photo.filter, photo.quality)
-                val saved = store.savePairedJpeg(name, rendered, photo.orientation)
-                if (raw == null || metadata == null) return@runCatching saved
+                val jpegFile = if (pending.singleFile) null else store.savePairedJpeg(name, rendered, photo.orientation)
+                if (raw == null || metadata == null) return@runCatching checkNotNull(jpegFile)
                 val original = runCatching {
-                    val recipe = JSONObject()
-                        .put("format", "PkCamera edit")
-                        .put("version", 2)
-                        .put("filter", photo.filter.editRecipe())
-                        .put("centerCropRatio", photo.aspect.ratio.toDouble())
-                        .put("zoom", pending.zoom.toDouble())
-                    store.saveDng(name) { stream ->
+                    val preview = rendered.takeIf { pending.singleFile }
+                    store.saveDng(name, preview, photo.orientation) { stream ->
+                        val recipe = JSONObject()
+                            .put("format", "PkCamera edit")
+                            .put("version", 2)
+                            .put("filter", photo.filter.editRecipe())
+                            .put("centerCropRatio", photo.aspect.ratio.toDouble())
+                            .put("zoom", pending.zoom.toDouble())
                         DngCreator(pending.characteristics, metadata).use { dng ->
                             dng.setOrientation(exifOrientation(photo.orientation))
                             dng.setDescription(recipe.toString())
                             dng.writeImage(stream, raw)
                         }
                     }
-                }.onFailure { rawError = it }.getOrNull()
-                saved.copy(rawOriginal = original)
+                }
+                if (jpegFile == null) original.getOrThrow()
+                else jpegFile.copy(rawOriginal = original.onFailure { rawError = it }.getOrNull()?.uri)
             }
             raw?.close()
             handler.post {
                 if (token == generation && state == CameraState.TAKING_PHOTO) state = CameraState.READY
                 result.onSuccess { saved ->
                     didSave(saved)
-                    if (saved.rawOriginal == null) report("Saved JPEG. Couldn’t save the DNG original.", rawError)
+                    if (!pending.singleFile && saved.rawOriginal == null) {
+                        report("Saved JPEG. Couldn’t save the DNG original.", rawError)
+                    }
                 }.onFailure { report("Couldn’t save the photo.", it) }
             }
         }

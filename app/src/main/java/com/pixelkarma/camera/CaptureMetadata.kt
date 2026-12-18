@@ -150,18 +150,18 @@ internal fun stripMp4Metadata(input: FileChannel, output: FileChannel) {
     require(sawMovie) { "MP4 movie header is missing" }
 }
 
-private fun FileChannel.readAt(offset: Long, size: Int): ByteBuffer {
+internal fun FileChannel.readAt(offset: Long, size: Int): ByteBuffer {
     val buffer = ByteBuffer.allocate(size)
     while (buffer.hasRemaining()) {
-        check(read(buffer, offset + buffer.position()) > 0) { "Could not read MP4 box" }
+        check(read(buffer, offset + buffer.position()) > 0) { "Could not read capture data" }
     }
     buffer.flip()
     return buffer
 }
 
-private fun FileChannel.writeAt(offset: Long, buffer: ByteBuffer) {
+internal fun FileChannel.writeAt(offset: Long, buffer: ByteBuffer) {
     val start = buffer.position()
     while (buffer.hasRemaining()) {
-        check(write(buffer, offset + buffer.position() - start) > 0) { "Could not update MP4 box" }
+        check(write(buffer, offset + buffer.position() - start) > 0) { "Could not write capture data" }
     }
 }

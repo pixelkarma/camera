@@ -25,8 +25,10 @@ internal enum class GalleryDestination(val label: String) {
     PKGALLERY("PkGallery"),
 }
 
-internal enum class PhotoOutput(val label: String) {
-    JPEG("JPEG"), JPEG_AND_DNG("JPEG + DNG")
+internal enum class PhotoOutput(val label: String, val includesDng: Boolean) {
+    JPEG("JPEG", includesDng = false),
+    JPEG_AND_DNG("JPEG + DNG", includesDng = true),
+    DNG("Single DNG", includesDng = true),
 }
 
 internal enum class JpegQuality(val label: String, val compression: Int?) {

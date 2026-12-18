@@ -191,7 +191,7 @@ private fun CapturePage(capture: SavedCapture, current: Boolean) {
                 val width = bounds.width.coerceIn(1, 1920)
                 val height = bounds.height.coerceIn(1, 1920)
                 val bitmap = if (video) resolver.loadThumbnail(capture.uri, Size(width, height), null)
-                else ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, capture.uri)) { decoder, info, _ ->
+                else ImageDecoder.decodeBitmap(captureImageSource(resolver, capture)) { decoder, info, _ ->
                     val photoWidth = (width * 2).coerceAtMost(GalleryPhotoMaxEdge)
                     val photoHeight = (height * 2).coerceAtMost(GalleryPhotoMaxEdge)
                     val scale = minOf(1f, photoWidth.toFloat() / info.size.width, photoHeight.toFloat() / info.size.height)

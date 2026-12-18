@@ -1,6 +1,7 @@
 package com.pixelkarma.camera
 
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.os.SystemClock
 import android.util.Size
 import androidx.compose.animation.animateColorAsState
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -325,7 +327,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         ViewfinderTextButton(
             "Flash", camera.flash && camera.hasFlash, camera.canToggleFlash,
-            Modifier.width(54.dp).toggleable(
+            Modifier.toggleable(
                 value = camera.flash && camera.hasFlash,
                 enabled = camera.canToggleFlash,
                 role = Role.Switch,
@@ -334,7 +336,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
         )
         ViewfinderTextButton(
             if (timer == 0) "Timer" else "${timer}s", timer != 0, ready,
-            Modifier.width(54.dp).semantics {
+            Modifier.semantics {
                 contentDescription = "Timer"
                 stateDescription = if (timer == 0) "Off" else "$timer seconds"
             }.clickable(enabled = ready, role = Role.Button, onClick = withCameraTick {
@@ -350,7 +352,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
             val aspect = camera.aspect
             ViewfinderTextButton(
                 aspect.label, true, ready,
-                Modifier.width(54.dp).semantics {
+                Modifier.semantics {
                     contentDescription = "Aspect ratio"
                     stateDescription = if (aspect == PhotoAspect.XPAN) "XPan, 65 to 24" else aspect.label
                 }.clickable(enabled = ready, role = Role.Button, onClick = withCameraTick {
@@ -363,7 +365,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
         val filterEnabled = ready || recording
         ViewfinderTextButton(
             "Filter", camera.photoFilter != PhotoFilter.ORIGINAL, filterEnabled,
-            Modifier.width(54.dp).clickable(enabled = filterEnabled, role = Role.Button,
+            Modifier.clickable(enabled = filterEnabled, role = Role.Button,
                 onClick = withCameraTick(openFilters)),
         )
     }
@@ -372,12 +374,12 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
 @Composable
 private fun ViewfinderTextButton(label: String, active: Boolean, enabled: Boolean, modifier: Modifier) {
     val opacity = if (enabled) 1f else 0.5f
-    Box(modifier.heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
+    Box(modifier.widthIn(min = 64.dp).heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
         Text(
             label,
             Modifier.clip(CircleShape)
                 .background(if (active) Color.White.copy(alpha = opacity) else Color.Black.copy(alpha = 0.5f))
-                .padding(horizontal = 4.dp, vertical = 4.dp),
+                .padding(horizontal = 15.dp, vertical = 4.dp),
             color = if (active) Color.Black else Color.White.copy(alpha = opacity),
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
@@ -398,18 +400,21 @@ internal fun viewfinderButtonColors(camera: CameraSession) =
 @Composable
 private fun LensControl(camera: CameraSession, enabled: Boolean, rotation: Float, modifier: Modifier) {
     var expanded by remember { mutableStateOf(false) }
-    if (camera.lenses.size < 2) return
+    val selected = camera.selectedLens ?: return
+    val label = camera.displayLens
     Box(modifier) {
         FilledTonalButton(
-            onClick = withCameraTick { expanded = true }, enabled = enabled,
+            onClick = withCameraTick { expanded = true }, enabled = enabled && camera.lenses.size > 1,
             colors = viewfinderButtonColors(camera),
-            modifier = Modifier.rotate(rotation).semantics { contentDescription = "Select camera" },
+            modifier = Modifier.rotate(rotation).semantics {
+                contentDescription = "Select camera"
+                stateDescription = label
+            },
             contentPadding = PaddingValues(horizontal = 12.dp),
-        ) { Text("Lens", maxLines = 1) }
+        ) { Text(label, maxLines = 1) }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             camera.lenses.forEach { lens ->
-                val label = if (lens.front) "Front" else lens.name
-                ControlMenuItem(label, selected = camera.displayLens == lens.name) {
+                ControlMenuItem(lens.name, selected = selected == lens) {
                     expanded = false
                     camera.selectLens(lens)
                 }
@@ -848,7 +853,17 @@ private fun CaptureThumbnail(
     val resolver = LocalContext.current.contentResolver
     val thumbnail by produceState<android.graphics.Bitmap?>(null, capture) {
         value = if (capture == null) null else withContext(Dispatchers.IO) {
-            runCatching { resolver.loadThumbnail(capture.uri, Size(120, 120), null) }.getOrNull()
+            runCatching {
+                if (capture.mimeType == DngMimeType) {
+                    ImageDecoder.decodeBitmap(captureImageSource(resolver, capture)) { decoder, info, _ ->
+                        val scale = min(1f, 120f / maxOf(info.size.width, info.size.height))
+                        decoder.setTargetSize((info.size.width * scale).roundToInt().coerceAtLeast(1),
+                            (info.size.height * scale).roundToInt().coerceAtLeast(1))
+                    }
+                } else {
+                    resolver.loadThumbnail(capture.uri, Size(120, 120), null)
+                }
+            }.getOrNull()
         }
     }
     Box(

@@ -139,14 +139,16 @@ internal fun CameraSettingsContent(
     SettingSwitch("Show status bar", showStatusBar, setShowStatusBar)
     SettingChoices("Photo output", PhotoOutput.entries, camera.photoOutput, PhotoOutput::label,
         camera::choosePhotoOutput, enabled = ready || camera.state == CameraState.RECORDING)
-    Text(
-        if (camera.photoOutput == PhotoOutput.JPEG_AND_DNG && !camera.rawAvailable) {
+    if (camera.photoOutput.includesDng) {
+        val outputDescription = if (!camera.rawAvailable) {
             "This lens or mode saves JPEG. Switch to a RAW-capable lens in Photo mode for DNG."
+        } else if (camera.photoOutput == PhotoOutput.JPEG_AND_DNG) {
+            "Saves two files, a finished JPEG and a RAW original."
         } else {
-            "DNG saves a RAW original alongside the JPEG in Photo mode on supported lenses."
-        },
-        style = MaterialTheme.typography.bodySmall,
-    )
+            "Saves one DNG containing the RAW original and finished JPEG."
+        }
+        Text(outputDescription, style = MaterialTheme.typography.bodySmall)
+    }
     SettingChoices("JPEG quality", JpegQuality.entries, camera.jpegQuality, JpegQuality::label, camera::chooseJpegQuality)
     SettingSwitch("Grid", camera.grid) { camera.grid = it }
     SettingSwitch("Level", camera.level) { camera.level = it }

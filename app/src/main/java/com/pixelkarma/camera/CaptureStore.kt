@@ -2,10 +2,16 @@ package com.pixelkarma.camera
 
 import android.content.ContentResolver
 import android.content.ContentValues
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+
+internal const val DngMimeType = "image/x-adobe-dng"
 
 internal data class SavedCapture(val uri: Uri, val mimeType: String, val rawOriginal: Uri? = null)
 
@@ -49,10 +55,27 @@ internal class CaptureStore(private val resolver: ContentResolver) {
     fun savePairedJpeg(name: String, jpeg: ByteArray, orientation: Int): SavedCapture =
         saveJpeg(create("$name.jpg", "image/jpeg"), jpeg, orientation)
 
-    fun saveDng(name: String, write: (OutputStream) -> Unit): Uri =
-        finish(create("$name.dng", "image/x-adobe-dng")) { capture ->
+    fun saveDng(name: String, preview: ByteArray?, orientation: Int, write: (OutputStream) -> Unit): SavedCapture =
+        finish(create("$name.dng", DngMimeType)) { capture ->
             requireNotNull(resolver.openOutputStream(capture.uri)).use(write)
-        }.uri
+            if (preview != null) embedJpeg(capture.uri, preview, orientation)
+        }
+
+    private fun embedJpeg(uri: Uri, jpeg: ByteArray, orientation: Int) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        val tagged = ByteArrayOutputStream(jpeg.size + 36).also {
+            writeJpegWithOrientation(jpeg, orientation, it)
+        }.toByteArray()
+        val read = requireNotNull(resolver.openFileDescriptor(uri, "r"))
+        ParcelFileDescriptor.AutoCloseInputStream(read).use { input ->
+            val write = requireNotNull(resolver.openFileDescriptor(uri, "rw"))
+            ParcelFileDescriptor.AutoCloseOutputStream(write).use { output ->
+                DngPreview(input.channel).attach(output.channel, tagged, bounds.outWidth, bounds.outHeight,
+                    exifOrientation(orientation))
+            }
+        }
+    }
 
     private fun saveJpeg(capture: SavedCapture, jpeg: ByteArray, orientation: Int): SavedCapture = finish(capture) {
         requireNotNull(resolver.openOutputStream(capture.uri)).use {
@@ -80,4 +103,15 @@ internal class CaptureStore(private val resolver: ContentResolver) {
             throw error
         }
     }
+}
+
+internal fun captureImageSource(resolver: ContentResolver, capture: SavedCapture): ImageDecoder.Source {
+    if (capture.mimeType == DngMimeType) {
+        val preview = runCatching {
+            val descriptor = requireNotNull(resolver.openFileDescriptor(capture.uri, "r"))
+            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { DngPreview(it.channel).read() }
+        }.getOrNull()
+        if (preview != null) return ImageDecoder.createSource(ByteBuffer.wrap(preview))
+    }
+    return ImageDecoder.createSource(resolver, capture.uri)
 }

@@ -15,6 +15,7 @@ internal data class Lens(
     val nativeMagnification: Float = 1f,
     val physicalId: String? = null,
     val physicalCropSupported: Boolean = false,
+    val physicalNames: Map<String, String> = emptyMap(),
 ) {
     val front = characteristics[CameraCharacteristics.LENS_FACING] ==
         CameraCharacteristics.LENS_FACING_FRONT
@@ -41,43 +42,71 @@ internal fun findLenses(manager: CameraManager): List<Lens> {
         it.value[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
     }
     val main = rear.firstOrNull { it.value.physicalCameraIds.isNotEmpty() } ?: rear.firstOrNull()
-    return buildList {
+    val lenses = buildList {
         if (main != null) {
-            val standard = Lens("Main", main.key, main.value)
+            val mainScale = opticalScale(main.value)
+            val physical = main.value.physicalCameraIds.associateWith { id ->
+                devices[id] ?: runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+            }
+            fun magnification(properties: CameraCharacteristics): Float? =
+                opticalScale(properties)?.let { scale -> mainScale?.let { scale / it } }
+
+            val physicalNames = distinctLensNames(physical.mapValues { (id, properties) ->
+                rearLensName(properties?.let(::magnification), id)
+            })
+            val standard = Lens("Normal", main.key, main.value, physicalNames = physicalNames)
             add(standard)
             if (standard.minZoom < 0.95f) {
-                add(standard.copy(name = "Ultrawide", initialZoom = standard.minZoom))
+                add(standard.copy(name = rearLensName(standard.minZoom, main.key), initialZoom = standard.minZoom))
             } else {
                 val others = rear.filter { it.key != main.key }.map {
-                    Lens("Rear", it.key, it.value)
+                    Lens(cameraDeviceName(it.key), it.key, it.value)
                 }
-                val hidden = (main.value.physicalCameraIds - devices.keys).mapNotNull { id ->
-                    runCatching { manager.getCameraCharacteristics(id) }.getOrNull()?.let {
+                val hidden = physical.filterKeys { it !in devices }.mapNotNull { (id, properties) ->
+                    properties?.let {
                         Lens(
-                            "Rear", main.key, it, physicalId = id,
+                            cameraDeviceName(id), main.key, it, physicalId = id,
                             physicalCropSupported = main.value.availablePhysicalCameraRequestKeys
                                 ?.contains(CaptureRequest.SCALER_CROP_REGION) == true,
                         )
                     }
                 }
-                val mainRatio = opticalScale(main.value)
                 (others + hidden).mapNotNull { lens ->
-                    val magnification = opticalScale(lens.characteristics)?.let { angle ->
-                        mainRatio?.let { angle / it }
-                    }
-                    magnification?.takeIf { abs(it - 1f) >= 0.15f }?.let {
+                    val ratio = magnification(lens.characteristics)
+                    if (ratio != null && abs(ratio - 1f) >= 0.15f) {
                         lens.copy(
-                            name = if (it < 1f) "Ultrawide" else "Telephoto",
-                            nativeMagnification = it,
+                            name = rearLensName(ratio, lens.physicalId ?: lens.deviceId),
+                            nativeMagnification = ratio,
                         )
-                    }
-                }.distinctBy { it.name }.forEach(::add)
+                    } else null
+                }.forEach(::add)
             }
         }
         devices.entries.firstOrNull {
             it.value[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT
-        }?.let { add(Lens("Front", it.key, it.value)) }
+        }?.let { add(Lens("Face", it.key, it.value)) }
     }
+    val names = distinctLensNames(lenses.associate { it.menuId to it.name })
+    return lenses.map { lens ->
+        lens.copy(name = names.getValue(lens.menuId))
+    }
+}
+
+private val Lens.menuId: String get() = physicalId ?: if (initialZoom < 0.95f) "$deviceId:$initialZoom" else deviceId
+
+internal fun cameraDeviceName(id: String): String = if (id.all(Char::isDigit)) "Camera $id" else id
+
+internal fun rearLensName(ratio: Float?, id: String): String = when {
+    ratio == null || !ratio.isFinite() || ratio <= 0f -> cameraDeviceName(id)
+    ratio <= 0.70f -> "Ultra-Wide"
+    ratio < 0.95f -> "Wide"
+    ratio < 1.15f -> "Normal"
+    else -> "Telephoto"
+}
+
+internal fun distinctLensNames(names: Map<String, String>): Map<String, String> {
+    val counts = names.values.groupingBy { it }.eachCount()
+    return names.mapValues { (id, name) -> if (counts.getValue(name) > 1) "$name ($id)" else name }
 }
 
 private fun opticalScale(characteristics: CameraCharacteristics): Float? {
