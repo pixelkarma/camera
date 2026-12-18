@@ -177,6 +177,7 @@ internal fun CameraScreen(
 
     Box(Modifier.fillMaxSize().background(Background)) {
         AndroidView(factory = { camera.previewView() }, modifier = Modifier.fillMaxSize())
+        if (!showCaptures) ViewfinderAssistOverlay(camera)
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = shutterLight.value }.background(Color.White))
         ViewfinderGuides(camera, tilt, levelMovementAt)
         if (focus != null && camera.focusAvailable && (ready || showPhotoControls)) FocusControls(camera, rotation)

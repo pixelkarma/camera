@@ -114,6 +114,9 @@ internal class CameraSession(
         private set
     var grid by mutableStateOf(false)
     var level by mutableStateOf(false)
+    var focusPeaking by mutableStateOf(false)
+    var zebra by mutableStateOf(false)
+    var zebraThreshold by mutableIntStateOf(95)
     private class FocusAttempt(var startFrame: Long? = null)
 
     private var focusAttempt: FocusAttempt? = null
@@ -1411,6 +1414,35 @@ internal class CameraSession(
         val scale = max(frame.width / streamWidth, frame.height / streamHeight)
         return SizeF(streamWidth * scale, streamHeight * scale)
     }
+
+    fun sampleViewfinder(): ViewfinderAssistFrame? {
+        if (!active || reviewing || (state != CameraState.READY && state != CameraState.RECORDING)) return null
+        val view = texture?.takeIf { it.isAvailable } ?: return null
+        val size = previewSize ?: return null
+        val current = lens ?: return null
+        val clip = view.clipBounds ?: return null
+        val placement = previewPlacement(view, size, current) ?: return null
+        val scale = min(1f, 480f / max(placement.width, placement.height))
+        val bitmap = try {
+            view.getBitmap(
+                (placement.width * scale).roundToInt().coerceAtLeast(1),
+                (placement.height * scale).roundToInt().coerceAtLeast(1),
+            )
+        } catch (_: IllegalStateException) {
+            null
+        } ?: return null
+        // A TextureView snapshot has the buffer orientation, but excludes the view's placement and clip.
+        val destination = Rect(
+            ((view.width - placement.width) / 2).roundToInt(),
+            ((view.height - placement.height) / 2).roundToInt(),
+            ((view.width + placement.width) / 2).roundToInt(),
+            ((view.height + placement.height) / 2).roundToInt(),
+        )
+        return ViewfinderAssistFrame(bitmap, destination, clip, Size(view.width, view.height), generation)
+    }
+
+    fun isCurrentViewfinderFrame(frame: ViewfinderAssistFrame): Boolean =
+        active && !reviewing && frame.generation == generation
 
     private fun updateTransform() {
         val view = texture ?: return

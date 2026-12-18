@@ -139,6 +139,12 @@ internal fun SettingsControl(
                     SettingsTab.VIEWFINDER -> {
                         SettingSwitch("Grid", camera.grid, true) { camera.grid = it }
                         SettingSwitch("Level", camera.level, true) { camera.level = it }
+                        SettingSwitch("Focus peaking", camera.focusPeaking, true) { camera.focusPeaking = it }
+                        SettingSwitch("Zebra stripes", camera.zebra, true) { camera.zebra = it }
+                        if (camera.zebra) {
+                            SettingChoices("Zebra level", listOf(90, 95, 100), camera.zebraThreshold, true,
+                                { "$it%" }, { camera.zebraThreshold = it })
+                        }
                         GalleryDestinationSetting(galleryDestination, setGalleryDestination)
                         TextButton(
                             enabled = ready && camera.focusAvailable,
