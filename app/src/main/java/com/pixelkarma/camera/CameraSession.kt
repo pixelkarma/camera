@@ -143,14 +143,23 @@ internal class CameraSession(
     var shutterPulse by mutableIntStateOf(0)
         private set
 
+    private val panoramaProcessor = PanoramaProcessor(handler, store::savePhoto) { result ->
+        result.onSuccess(::didSave).onFailure { error ->
+            report("Couldn’t save the panorama. Try a slower sweep with more detail in the scene.", error)
+        }
+    }
     private val panorama = Panorama(activity, handler, { capturePhoto() }, ::captureOrientation,
-        ::savePanorama,
-        ::refreshRepeating,
-        ::reportPanoramaFailure,
+        onFrame = ::processPanoramaFrame,
+        onFinish = panoramaProcessor::finish,
+        onCancel = panoramaProcessor::cancel,
+        onActiveChange = ::refreshRepeating,
+        failed = ::reportPanoramaFailure,
     )
     val panoramaGuide: PanoramaGuide? get() = panorama.guide
+    val panoramaPreview get() = panoramaProcessor.preview
     val panoramaActive: Boolean get() = panorama.active
     val panoramaFinishing: Boolean get() = panorama.finishing
+    val panoramaSaving: Boolean get() = panoramaProcessor.saving
     val canQueuePhoto: Boolean get() = mode == CaptureMode.PHOTO && timer == 0 && state == CameraState.TAKING_PHOTO
     val focusAvailable: Boolean get() = nativeExtension == null && !panorama.active && highSpeed == null
     val zoomAvailable: Boolean get() = nativeExtension == null && mode != CaptureMode.PANORAMA && highSpeed == null
@@ -166,8 +175,7 @@ internal class CameraSession(
         report(text)
     }
 
-    private fun savePanorama(frames: List<PanoramaFrame>, orientation: Int, reverse: Boolean) {
-        val token = generation
+    private fun processPanoramaFrame(frame: PanoramaFrame, orientation: Int) {
         val current = lens ?: return
         val focal = current.characteristics[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.firstOrNull()
         val sensor = current.characteristics[CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE]
@@ -175,16 +183,7 @@ internal class CameraSession(
         val focalRatio = if (focal != null && frameWidth != null && frameWidth > 0f) {
             (focal * current.initialZoom / frameWidth).coerceIn(0.45f, 2.5f)
         } else 0.95f
-        state = CameraState.TAKING_PHOTO
-        io.execute {
-            val result = runCatching { store.savePhoto(stitchPanorama(frames, orientation, reverse, focalRatio), orientation) }
-            handler.post {
-                if (generation == token) state = CameraState.READY
-                result.onSuccess(::didSave).onFailure { error ->
-                    report("Couldn’t stitch the panorama. Try a slower sweep with more detail in the scene.", error)
-                }
-            }
-        }
+        panoramaProcessor.add(frame, orientation, focalRatio)
     }
 
     val hasFlash: Boolean get() = lens?.characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -293,6 +292,7 @@ internal class CameraSession(
     fun destroy() {
         destroyed = true
         pause()
+        panoramaProcessor.close()
         if (shutterSound.isInitialized()) shutterSound.value.release()
         if (texture?.isAvailable != true) shutDownWorkers()
     }
@@ -634,9 +634,12 @@ internal class CameraSession(
     }
 
     fun takePhoto() {
-        if (mode == CaptureMode.PANORAMA && panorama.active) {
-            panorama.finish()
-            return
+        if (mode == CaptureMode.PANORAMA) {
+            if (panorama.active) {
+                panorama.finish()
+                return
+            }
+            if (panoramaSaving) return
         }
         if (mode == CaptureMode.PHOTO && timer == 0 && (state == CameraState.READY || canQueuePhoto)) {
             if (regularPhotos.offer(captureOrientation(), capturing = state == CameraState.TAKING_PHOTO)) {

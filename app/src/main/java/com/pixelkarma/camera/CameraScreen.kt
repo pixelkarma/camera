@@ -1,5 +1,6 @@
 package com.pixelkarma.camera
 
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Size
 import androidx.compose.animation.animateColorAsState
@@ -145,6 +146,7 @@ internal fun CameraScreen(
     val ready = camera.state == CameraState.READY
     val takingPhoto = camera.state == CameraState.TAKING_PHOTO
     val showPhotoControls = takingPhoto && camera.mode != CaptureMode.PANORAMA
+    val savingPanorama = camera.mode == CaptureMode.PANORAMA && camera.panoramaSaving
     val configurable = ready || camera.state == CameraState.ERROR
     val windowHeight = LocalWindowInfo.current.containerSize.height
     val compact = with(LocalDensity.current) { windowHeight.toDp() < 480.dp }
@@ -197,11 +199,26 @@ internal fun CameraScreen(
                     FilledTonalButton(onClick = withCameraTick(camera::retry), modifier = Modifier.rotate(rotation)) { Text("Retry") }
                 }
             }
-            val processingPhoto = takingPhoto &&
-                (camera.mode.extension != null || camera.mode == CaptureMode.PANORAMA && !camera.panoramaActive)
+            val processingPhoto = takingPhoto && camera.mode.extension != null
             if (camera.mode == CaptureMode.PANORAMA && (camera.panoramaActive || ready)) {
-                PanoramaSweepGuide(camera.panoramaGuide ?: PanoramaGuide(), camera.panoramaFinishing,
-                    Modifier.align(Alignment.Center))
+                if (savingPanorama) {
+                    Text(
+                        "Saving panorama…",
+                        Modifier.align(Alignment.Center).clip(CircleShape).background(Control)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                    )
+                } else {
+                    PanoramaSweepGuide(
+                        guide = camera.panoramaGuide ?: PanoramaGuide(),
+                        preview = camera.panoramaPreview,
+                        active = camera.panoramaActive,
+                        finishing = camera.panoramaFinishing,
+                        compact = compact,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                }
             }
             if (camera.state == CameraState.LOADING || camera.state == CameraState.STARTING_VIDEO || processingPhoto) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), strokeWidth = 3.dp)
@@ -241,7 +258,7 @@ internal fun CameraScreen(
                     Box(Modifier.align(Alignment.TopCenter)) {
                         Shutter(
                             mode = camera.mode,
-                            enabled = ready || recording || camera.canQueuePhoto ||
+                            enabled = (ready && !savingPanorama) || recording || camera.canQueuePhoto ||
                                 (camera.panoramaActive && !camera.panoramaFinishing),
                             keepAppearance = showPhotoControls,
                             recording = recording,
@@ -344,7 +361,14 @@ private fun ControlMenuItem(
 }
 
 @Composable
-private fun PanoramaSweepGuide(guide: PanoramaGuide, finishing: Boolean, modifier: Modifier = Modifier) {
+private fun PanoramaSweepGuide(
+    guide: PanoramaGuide,
+    preview: Bitmap?,
+    active: Boolean,
+    finishing: Boolean,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
     val color = if (guide.aligned) Accent else Color(0xFFFFC66D)
     Column(
         modifier.fillMaxWidth(0.86f).clip(RoundedCornerShape(18.dp))
@@ -353,6 +377,22 @@ private fun PanoramaSweepGuide(guide: PanoramaGuide, finishing: Boolean, modifie
     ) {
         Text(guide.prompt, color = Color.White, textAlign = TextAlign.Center,
             style = MaterialTheme.typography.bodyMedium)
+        if (active) {
+            Box(
+                Modifier.fillMaxWidth().padding(top = 8.dp).height(if (compact) 38.dp else 62.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Background),
+            ) {
+                if (preview != null) {
+                    Image(
+                        bitmap = remember(preview) { preview.asImageBitmap() },
+                        contentDescription = "Panorama preview",
+                        modifier = Modifier.fillMaxSize(),
+                        alignment = if (guide.direction < 0) Alignment.CenterEnd else Alignment.CenterStart,
+                        contentScale = ContentScale.Fit,
+                    )
+                }
+            }
+        }
         Canvas(Modifier.fillMaxWidth().height(66.dp)) {
             val edge = 16.dp.toPx()
             val lineY = center.y
