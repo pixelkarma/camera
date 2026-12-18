@@ -5,13 +5,18 @@ import android.content.ContentValues
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import java.io.OutputStream
 
-internal data class SavedCapture(val uri: Uri, val mimeType: String)
+internal data class SavedCapture(val uri: Uri, val mimeType: String, val rawOriginal: Uri? = null)
 
 internal class CaptureStore(private val resolver: ContentResolver) {
     fun create(video: Boolean): SavedCapture {
         val mimeType = if (video) "video/mp4" else "image/jpeg"
         val extension = if (video) "mp4" else "jpg"
+        return create("PK_${System.currentTimeMillis()}.$extension", mimeType, video)
+    }
+
+    private fun create(name: String, mimeType: String, video: Boolean = false): SavedCapture {
         val collection = if (video) {
             MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         } else {
@@ -19,7 +24,7 @@ internal class CaptureStore(private val resolver: ContentResolver) {
         }
         val directory = if (video) "Movies" else "Pictures"
         val uri = requireNotNull(resolver.insert(collection, ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "PK_${System.currentTimeMillis()}.$extension")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, "$directory/PkCamera")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -35,10 +40,21 @@ internal class CaptureStore(private val resolver: ContentResolver) {
     }
 
     fun discard(capture: SavedCapture) {
+        capture.rawOriginal?.let { resolver.delete(it, null, null) }
         resolver.delete(capture.uri, null, null)
     }
 
-    fun savePhoto(jpeg: ByteArray, orientation: Int): SavedCapture = finish(create(video = false)) { capture ->
+    fun savePhoto(jpeg: ByteArray, orientation: Int): SavedCapture = saveJpeg(create(video = false), jpeg, orientation)
+
+    fun savePairedJpeg(name: String, jpeg: ByteArray, orientation: Int): SavedCapture =
+        saveJpeg(create("$name.jpg", "image/jpeg"), jpeg, orientation)
+
+    fun saveDng(name: String, write: (OutputStream) -> Unit): Uri =
+        finish(create("$name.dng", "image/x-adobe-dng")) { capture ->
+            requireNotNull(resolver.openOutputStream(capture.uri)).use(write)
+        }.uri
+
+    private fun saveJpeg(capture: SavedCapture, jpeg: ByteArray, orientation: Int): SavedCapture = finish(capture) {
         requireNotNull(resolver.openOutputStream(capture.uri)).use {
             writeJpegWithOrientation(jpeg, orientation, it)
         }

@@ -42,6 +42,28 @@ class PhotoFilterTest {
     }
 
     @Test
+    fun plotTwistCoolsShadowsAndWarmsHighlights() {
+        val pixels = intArrayOf(0xFF303030.toInt(), 0xFFD0D0D0.toInt())
+
+        PhotoFilter.PLOT_TWIST.apply(pixels)
+
+        assertTrue((pixels[0] ushr 16 and 255) < (pixels[0] and 255))
+        assertTrue((pixels[1] ushr 16 and 255) > (pixels[1] and 255))
+    }
+
+    @Test
+    fun ufoRemapsAllThreePrimaryColors() {
+        val pixels = intArrayOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt(), 0xFF0000FF.toInt())
+
+        PhotoFilter.UFO.apply(pixels)
+
+        val dominantChannels = pixels.map { pixel ->
+            listOf(16, 8, 0).maxBy { pixel ushr it and 255 }
+        }
+        assertEquals(listOf(0, 16, 8), dominantChannels)
+    }
+
+    @Test
     fun partialStripLeavesUnusedPixelsUntouched() {
         val pixels = intArrayOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt(), 0xFF0000FF.toInt())
 

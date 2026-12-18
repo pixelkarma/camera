@@ -32,7 +32,14 @@ internal class GpuViewfinder {
         program.setFloatUniform("saturation", filter.saturation.toFloat())
         program.setFloatUniform("contrast", filter.contrast)
         program.setFloatUniform("lift", filter.lift.toFloat())
-        program.setFloatUniform("tint", filter.redShift.toFloat(), filter.greenShift.toFloat(), filter.blueShift.toFloat())
+        program.setRgbOffset("tint", filter.tint)
+        program.setRgbOffset("shadowTint", filter.shadows)
+        program.setRgbOffset("highlightTint", filter.highlights)
+        program.setFloatUniform("channelMix", filter.channelMix.toFloat())
         return RenderEffect.createRuntimeShaderEffect(program, "preview")
+    }
+
+    private fun RuntimeShader.setRgbOffset(name: String, offset: RgbOffset) {
+        setFloatUniform(name, offset.red.toFloat(), offset.green.toFloat(), offset.blue.toFloat())
     }
 }

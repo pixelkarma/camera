@@ -129,11 +129,25 @@ internal fun CameraSettingsContent(
     camera: CameraSession,
     keepAwake: Boolean,
     setKeepAwake: (Boolean) -> Unit,
+    showStatusBar: Boolean,
+    setShowStatusBar: (Boolean) -> Unit,
     galleryDestination: GalleryDestination,
     setGalleryDestination: (GalleryDestination) -> Unit,
 ) {
     val ready = camera.state == CameraState.READY
     SettingSwitch("Keep camera awake", keepAwake, setKeepAwake)
+    SettingSwitch("Show status bar", showStatusBar, setShowStatusBar)
+    SettingChoices("Photo output", PhotoOutput.entries, camera.photoOutput, PhotoOutput::label,
+        camera::choosePhotoOutput, enabled = ready || camera.state == CameraState.RECORDING)
+    Text(
+        if (camera.photoOutput == PhotoOutput.JPEG_AND_DNG && !camera.rawAvailable) {
+            "This lens or mode saves JPEG. Switch to a RAW-capable lens in Photo mode for DNG."
+        } else {
+            "DNG saves a RAW original alongside the JPEG in Photo mode on supported lenses."
+        },
+        style = MaterialTheme.typography.bodySmall,
+    )
+    SettingChoices("JPEG quality", JpegQuality.entries, camera.jpegQuality, JpegQuality::label, camera::chooseJpegQuality)
     SettingSwitch("Grid", camera.grid) { camera.grid = it }
     SettingSwitch("Level", camera.level) { camera.level = it }
     SettingSwitch("Focus peaking", camera.focusPeaking) { camera.focusPeaking = it }
@@ -206,6 +220,7 @@ private fun <T> SettingChoices(
     current: T,
     label: (T) -> String,
     select: (T) -> Unit,
+    enabled: Boolean = true,
 ) {
     Column {
         Text(title, style = MaterialTheme.typography.titleSmall)
@@ -213,6 +228,7 @@ private fun <T> SettingChoices(
             options.forEach { option ->
                 FilterChip(
                     selected = current == option,
+                    enabled = enabled,
                     onClick = withCameraTick { select(option) },
                     label = { Text(label(option)) },
                 )

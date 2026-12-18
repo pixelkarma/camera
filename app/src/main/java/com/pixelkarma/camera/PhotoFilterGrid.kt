@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,13 +31,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun PhotoFilterGrid(camera: CameraSession) {
-    val previews by produceState<Map<PhotoFilter, ImageBitmap>>(emptyMap(), camera, camera.state) {
-        repeat(4) {
-            val sample = camera.sampleViewfinder()
+internal fun PhotoFilterGrid(camera: CameraSession, visible: Boolean, onSelect: (PhotoFilter) -> Unit) {
+    val previews by produceState<Map<PhotoFilter, ImageBitmap>>(emptyMap(), camera, visible) {
+        while (isActive && visible) {
+            val sample = camera.sampleViewfinder(maximumEdge = 128)
             if (sample != null) {
                 val tiles = try {
                     withContext(Dispatchers.Default) { filterPreviews(sample.bitmap) }
@@ -44,9 +46,8 @@ internal fun PhotoFilterGrid(camera: CameraSession) {
                     sample.bitmap.recycle()
                 }
                 if (camera.isCurrentViewfinderFrame(sample)) value = tiles
-                return@produceState
             }
-            delay(125)
+            delay(140)
         }
     }
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -68,7 +69,7 @@ internal fun PhotoFilterGrid(camera: CameraSession) {
                             .selectable(
                                 selected = selected,
                                 role = Role.RadioButton,
-                                onClick = withCameraTick { camera.photoFilter = filter },
+                                onClick = withCameraTick { onSelect(filter) },
                             ),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
@@ -80,13 +81,14 @@ internal fun PhotoFilterGrid(camera: CameraSession) {
                         Text(filter.label, Modifier.padding(vertical = 7.dp), style = MaterialTheme.typography.labelLarge)
                     }
                 }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
 }
 
 private fun filterPreviews(source: Bitmap): Map<PhotoFilter, ImageBitmap> {
-    val edge = minOf(source.width, source.height, 240)
+    val edge = minOf(source.width, source.height)
     val pixels = IntArray(edge * edge)
     source.getPixels(pixels, 0, edge, (source.width - edge) / 2, (source.height - edge) / 2, edge, edge)
     return PhotoFilter.entries.associateWith { filter ->

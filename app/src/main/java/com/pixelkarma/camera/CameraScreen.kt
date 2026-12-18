@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,8 +32,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,6 +73,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -150,6 +150,8 @@ internal fun CameraScreen(
     startVideo: () -> Unit,
     keepAwake: Boolean,
     setKeepAwake: (Boolean) -> Unit,
+    showStatusBar: Boolean,
+    setShowStatusBar: (Boolean) -> Unit,
     galleryDestination: GalleryDestination,
     setGalleryDestination: (GalleryDestination) -> Unit,
     openInAndroidViewer: (SavedCapture) -> Boolean,
@@ -178,7 +180,7 @@ internal fun CameraScreen(
             camera.setReviewingCaptures(true)
             onDispose { camera.setReviewingCaptures(false) }
         }
-        SessionGallery(camera, onClose = { showCaptures = false })
+        SessionGallery(camera, showStatusBar, onClose = { showCaptures = false })
     }
     val focus = camera.focusPoint
     LaunchedEffect(focus, camera.focusLocked, camera.exposure, takingPhoto) {
@@ -303,10 +305,15 @@ internal fun CameraScreen(
             }
         }
         CameraPanel("Settings", panel == ViewfinderPanel.SETTINGS, onClose = { panel = null }) {
-            CameraSettingsContent(camera, keepAwake, setKeepAwake, galleryDestination, setGalleryDestination)
+            CameraSettingsContent(
+                camera, keepAwake, setKeepAwake, showStatusBar, setShowStatusBar, galleryDestination, setGalleryDestination,
+            )
         }
         CameraPanel("Filters", panel == ViewfinderPanel.FILTERS, onClose = { panel = null }) {
-            PhotoFilterGrid(camera)
+            PhotoFilterGrid(camera, visible = panel == ViewfinderPanel.FILTERS) { filter ->
+                camera.photoFilter = filter
+                panel = null
+            }
         }
     }
 }
@@ -320,7 +327,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         ViewfinderTextButton(
             "Flash", camera.flash && camera.hasFlash, camera.canToggleFlash,
-            Modifier.weight(1f).toggleable(
+            Modifier.width(54.dp).toggleable(
                 value = camera.flash && camera.hasFlash,
                 enabled = camera.canToggleFlash,
                 role = Role.Switch,
@@ -329,7 +336,7 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
         )
         ViewfinderTextButton(
             if (timer == 0) "Timer" else "${timer}s", timer != 0, ready,
-            Modifier.weight(1f).semantics {
+            Modifier.width(54.dp).semantics {
                 contentDescription = "Timer"
                 stateDescription = if (timer == 0) "Off" else "$timer seconds"
             }.clickable(enabled = ready, role = Role.Button, onClick = withCameraTick {
@@ -342,27 +349,23 @@ private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit
             }),
         )
         if (!camera.mode.video && camera.mode != CaptureMode.PANORAMA && !recording) {
-            Row(Modifier.weight(4f).selectableGroup()) {
-                PhotoAspect.entries.forEach { aspect ->
-                    val selected = camera.aspect == aspect
-                    ViewfinderTextButton(
-                        aspect.label, selected, ready,
-                        Modifier.weight(1f)
-                            .then(if (aspect == PhotoAspect.XPAN) Modifier.semantics {
-                                contentDescription = "XPan, 65 to 24"
-                            } else Modifier)
-                            .selectable(selected, enabled = ready, role = Role.RadioButton,
-                                onClick = withCameraTick { camera.setPhotoAspect(aspect) }),
-                    )
-                }
-            }
-        } else {
-            Spacer(Modifier.weight(4f))
+            val aspect = camera.aspect
+            ViewfinderTextButton(
+                aspect.label, true, ready,
+                Modifier.width(54.dp).semantics {
+                    contentDescription = "Aspect ratio"
+                    stateDescription = if (aspect == PhotoAspect.XPAN) "XPan, 65 to 24" else aspect.label
+                }.clickable(enabled = ready, role = Role.Button, onClick = withCameraTick {
+                    val ratios = PhotoAspect.entries
+                    camera.setPhotoAspect(ratios[(aspect.ordinal + 1) % ratios.size])
+                }),
+            )
         }
+        Spacer(Modifier.weight(1f))
         val filterEnabled = ready || recording
         ViewfinderTextButton(
             "Filter", camera.photoFilter != PhotoFilter.ORIGINAL, filterEnabled,
-            Modifier.weight(1f).clickable(enabled = filterEnabled, role = Role.Button,
+            Modifier.width(54.dp).clickable(enabled = filterEnabled, role = Role.Button,
                 onClick = withCameraTick(openFilters)),
         )
     }
@@ -702,14 +705,14 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     val zoom = camera.zoom
     val lens = camera.lens
     val mode = camera.mode
-    var pendingZoom by remember(lens, mode, zoom) { mutableStateOf<Float?>(null) }
-    val selectedZoom = pendingZoom ?: zoom
+    var dragZoom by remember(lens, mode, zoom) { mutableStateOf<Float?>(null) }
+    val selectedZoom = dragZoom ?: zoom
     val active = slots.indices.minBy { abs(slots[it] - selectedZoom) }
-    LaunchedEffect(lens, mode, zoom, pendingZoom) {
-        val target = pendingZoom ?: return@LaunchedEffect
+    LaunchedEffect(lens, mode, zoom, dragZoom) {
+        val target = dragZoom ?: return@LaunchedEffect
         delay(ZoomSwipeDebounceMillis)
-        if (pendingZoom == target) {
-            pendingZoom = null
+        if (dragZoom == target) {
+            dragZoom = null
             if (target != zoom && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
                 camera.updateZoom(target)
             }
@@ -721,40 +724,49 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     }
     fun display(ratio: Float): String = "${formatter.format(ratio * magnification)}×"
     fun selectZoom(ratio: Float) {
-        pendingZoom = null
+        dragZoom = null
         camera.updateZoom(ratio)
     }
-    fun step(direction: Int, fromSwipe: Boolean): Boolean {
-        if (camera.state == CameraState.TAKING_PHOTO) return false
-        val current = pendingZoom ?: camera.zoom
-        val next = if (direction > 0) presets.firstOrNull { it > current + 0.015f }
+    fun nextPreset(current: Float, direction: Int): Float? {
+        if (camera.state != CameraState.READY && camera.state != CameraState.RECORDING) return null
+        return if (direction > 0) presets.firstOrNull { it > current + 0.015f }
             else presets.lastOrNull { it < current - 0.015f }
-        if (next == null) return false
+    }
+    fun step(direction: Int): Boolean {
+        val next = nextPreset(camera.zoom, direction) ?: return false
         view.cameraTick()
-        if (fromSwipe) pendingZoom = next else selectZoom(next)
+        selectZoom(next)
         return true
     }
-    val swipeStep by rememberUpdatedState<(Int) -> Boolean> { step(it, fromSwipe = true) }
+    val swipeStep by rememberUpdatedState<(Int) -> Unit> { direction ->
+        nextPreset(dragZoom ?: camera.zoom, direction)?.let { next ->
+            view.cameraTick()
+            dragZoom = next
+        }
+    }
 
-    val swipe = Modifier.pointerInput(presets) {
+    val swipe = Modifier.pointerInput(presets, compact) {
         val threshold = 30.dp.toPx()
         var travel = 0f
-        detectVerticalDragGestures(
-            onDragStart = { travel = 0f },
-            onVerticalDrag = { change, amount ->
-                change.consume()
-                travel += amount
-                while (abs(travel) >= threshold) {
-                    if (travel < 0) { swipeStep(1); travel += threshold }
-                    else { swipeStep(-1); travel -= threshold }
-                }
-            },
-        )
+        val onDrag: (PointerInputChange, Float) -> Unit = { change, amount ->
+            change.consume()
+            travel += if (compact) amount else -amount
+            while (abs(travel) >= threshold) {
+                val direction = if (travel > 0) 1 else -1
+                swipeStep(direction)
+                travel -= direction * threshold
+            }
+        }
+        if (compact) {
+            detectHorizontalDragGestures(onDragStart = { travel = 0f }, onHorizontalDrag = onDrag)
+        } else {
+            detectVerticalDragGestures(onDragStart = { travel = 0f }, onVerticalDrag = onDrag)
+        }
     }.semantics {
         contentDescription = "Zoom ${display(selectedZoom)}"
         customActions = listOf(
-            CustomAccessibilityAction("Zoom in") { step(1, fromSwipe = false) },
-            CustomAccessibilityAction("Zoom out") { step(-1, fromSwipe = false) },
+            CustomAccessibilityAction("Zoom in") { step(1) },
+            CustomAccessibilityAction("Zoom out") { step(-1) },
         )
     }
 

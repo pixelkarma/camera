@@ -8,6 +8,9 @@ uniform float saturation;
 uniform float contrast;
 uniform float lift;
 uniform float3 tint;
+uniform float3 shadowTint;
+uniform float3 highlightTint;
+uniform float channelMix;
 
 float luminance(float3 rgb) {
     return floor(dot(rgb, float3(54.0, 183.0, 19.0)) / 256.0);
@@ -27,9 +30,18 @@ half4 main(float2 position) {
     float3 rgb = floor(float3(source.rgb) / float(source.a) * 255.0 + 0.5);
     float luma = luminance(rgb);
     if (grade != 0) {
-        rgb = clamp(luma + floor(((rgb - luma) * saturation + 128.0) / 256.0), 0.0, 255.0);
+        float gradeLuma = luma;
+        if (channelMix != 0.0) {
+            rgb += floor(((rgb.gbr - rgb) * channelMix + 128.0) / 256.0);
+            gradeLuma = luminance(rgb);
+        }
+        rgb = clamp(gradeLuma + floor(((rgb - gradeLuma) * saturation + 128.0) / 256.0), 0.0, 255.0);
         float3 midtone = 1.0 - abs(rgb - 127.5) / 127.5;
-        rgb = clamp(floor((rgb - 127.5) * contrast + 127.5 + lift + tint * midtone + 0.5), 0.0, 255.0);
+        float3 shadowWeight = max(1.0 - rgb / 127.5, 0.0);
+        float3 highlightWeight = max(rgb / 127.5 - 1.0, 0.0);
+        float3 tone = (rgb - 127.5) * contrast + 127.5 + lift;
+        rgb = clamp(floor(tone + tint * midtone + shadowTint * shadowWeight
+            + highlightTint * highlightWeight + 0.5), 0.0, 255.0);
     }
 
     if (peaking != 0) {

@@ -353,13 +353,13 @@ internal class PanoramaStitcher(
 
     fun preview(): Bitmap = render(preview = true).also(filter::apply)
 
-    fun jpeg(): ByteArray {
-        firstJpeg?.let { return processPhotoJpeg(it, filter = filter) }
+    fun jpeg(quality: JpegQuality): ByteArray {
+        firstJpeg?.let { return processPhotoJpeg(it, filter = filter, quality = quality) }
         val result = render(preview = false)
         try {
             filter.apply(result)
             return ByteArrayOutputStream().also {
-                check(result.compress(Bitmap.CompressFormat.JPEG, 93, it))
+                check(result.compress(Bitmap.CompressFormat.JPEG, quality.compression ?: 93, it))
             }.toByteArray()
         } finally {
             result.recycle()

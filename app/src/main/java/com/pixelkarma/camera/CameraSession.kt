@@ -2,6 +2,7 @@ package com.pixelkarma.camera
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.SharedPreferences
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.PointF
@@ -9,6 +10,7 @@ import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.util.SizeF
 import androidx.annotation.RequiresApi
+import androidx.core.content.edit
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
@@ -20,11 +22,13 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.DngCreator
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
+import android.media.Image
 import android.media.MediaRecorder
 import android.media.MediaActionSound
 import android.os.Build
@@ -47,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.concurrent.Executors
 import java.util.concurrent.ForkJoinPool
+import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -70,6 +75,7 @@ internal enum class CameraState { LOADING, READY, TAKING_PHOTO, STARTING_VIDEO, 
 
 internal class CameraSession(
     private val activity: Activity,
+    private val settings: SharedPreferences,
     private val deviceOrientation: () -> Int,
 ) : TextureView.SurfaceTextureListener {
     private val manager = activity.getSystemService(CameraManager::class.java)
@@ -90,12 +96,23 @@ internal class CameraSession(
     private var preview: Surface? = null
     private var previewSize: Size? = null
     private var reader: ImageReader? = null
+    private var rawReader: ImageReader? = null
     private var repeating: CaptureRequest.Builder? = null
     private var recorder: MediaRecorder? = null
     private var pendingVideo: SavedCapture? = null
     @Volatile private var generation = 0
-    private data class StillCapture(val orientation: Int, val aspect: PhotoAspect, val filter: PhotoFilter)
+    private data class StillCapture(
+        val orientation: Int, val aspect: PhotoAspect, val filter: PhotoFilter, val quality: JpegQuality,
+    )
+    private class RawCapture(val characteristics: CameraCharacteristics, val zoom: Float) {
+        var jpeg: ByteArray? = null
+        var jpegTimestamp = 0L
+        var image: Image? = null
+        var result: TotalCaptureResult? = null
+        var rawLost = false
+    }
     private var stillCapture: StillCapture? = null
+    private var rawCapture: RawCapture? = null
     private var photoTimeout: Runnable? = null
     private var extensionSession: CameraExtensionSession? = null
     private var highSpeed: CameraConstrainedHighSpeedCaptureSession? = null
@@ -117,6 +134,15 @@ internal class CameraSession(
     var zebra by mutableStateOf(false)
     var zebraThreshold by mutableIntStateOf(95)
     var photoFilter by mutableStateOf(PhotoFilter.ORIGINAL)
+    var photoOutput by mutableStateOf(
+        PhotoOutput.entries.firstOrNull { it.name == settings.getString("photo_output", null) } ?: PhotoOutput.JPEG,
+    )
+        private set
+    var jpegQuality by mutableStateOf(
+        JpegQuality.entries.firstOrNull { it.name == settings.getString("jpeg_quality", null) } ?: JpegQuality.HIGH,
+    )
+        private set
+    private var rawRejected by mutableStateOf(emptySet<String>())
     private class FocusAttempt(var startFrame: Long? = null)
 
     private var focusAttempt: FocusAttempt? = null
@@ -153,7 +179,7 @@ internal class CameraSession(
     }
     private val panorama = Panorama(activity, handler, { capturePhoto() }, ::captureOrientation,
         onFrame = ::processPanoramaFrame,
-        onFinish = panoramaProcessor::finish,
+        onFinish = { panoramaProcessor.finish(jpegQuality) },
         onCancel = panoramaProcessor::cancel,
         onActiveChange = ::refreshRepeating,
         failed = ::reportPanoramaFailure,
@@ -163,7 +189,9 @@ internal class CameraSession(
     val panoramaActive: Boolean get() = panorama.active
     val panoramaFinishing: Boolean get() = panorama.finishing
     val panoramaSaving: Boolean get() = panoramaProcessor.saving
-    val canQueuePhoto: Boolean get() = mode == CaptureMode.PHOTO && timer == 0 && state == CameraState.TAKING_PHOTO
+    val canQueuePhoto: Boolean get() = mode == CaptureMode.PHOTO && rawReader == null &&
+        timer == 0 && state == CameraState.TAKING_PHOTO
+    val rawAvailable: Boolean get() = mode == CaptureMode.PHOTO && lens?.rawSize() != null
     val focusAvailable: Boolean get() = nativeExtension == null && !panorama.active && highSpeed == null
     val zoomAvailable: Boolean get() = nativeExtension == null && mode != CaptureMode.PANORAMA && highSpeed == null
     val previewAspect: Float get() = when {
@@ -334,7 +362,8 @@ internal class CameraSession(
         if (mode !in supportedModes) mode = CaptureMode.PHOTO
         if (state == CameraState.READY && next.deviceId == current?.deviceId &&
             next.physicalId == current.physicalId && mode == previousMode && nativeExtension == null && extensionSession == null &&
-            (!mode.video || previousProfile == videoProfile)
+            (!mode.video || previousProfile == videoProfile) &&
+            ((rawReader != null) == (rawAvailable && photoOutput == PhotoOutput.JPEG_AND_DNG))
         ) {
             zoom = next.initialZoom
             refreshRepeating()
@@ -357,9 +386,10 @@ internal class CameraSession(
 
     fun zoomPresets(): List<Float> {
         val current = lens ?: return emptyList()
-        val presets = listOf(current.minZoom, 1f / current.nativeMagnification,
+        val minimum = minimumZoom(current)
+        val presets = listOf(minimum, 1f / current.nativeMagnification,
             2f / current.nativeMagnification)
-            .filter { it in current.minZoom..current.maxZoom }
+            .filter { it in minimum..current.maxZoom }
             .distinct().sorted()
         return if (presets.size == 1 && current.maxZoom > current.minZoom) presets + current.maxZoom
             else presets
@@ -370,8 +400,37 @@ internal class CameraSession(
         if ((state != CameraState.READY && state != CameraState.RECORDING) ||
             !zoomAvailable
         ) return
-        zoom = requested.coerceIn(current.minZoom, current.maxZoom)
+        zoom = requested.coerceIn(minimumZoom(current), current.maxZoom)
         refreshRepeating()
+    }
+
+    // Logical RAW streams stay on the default physical camera, so ultrawide zoom is unavailable there.
+    private fun minimumZoom(current: Lens): Float =
+        if (rawReader != null) minOf(1f, current.maxZoom).coerceAtLeast(current.minZoom) else current.minZoom
+
+    private fun Lens.rawSize(): Size? {
+        if (physicalId != null || initialZoom < 0.95f || deviceId in rawRejected ||
+            characteristics[CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES]
+                ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) != true
+        ) return null
+        return characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+            ?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull(Size::area)
+    }
+
+    fun choosePhotoOutput(output: PhotoOutput) {
+        if ((state != CameraState.READY && state != CameraState.RECORDING) || output == photoOutput) return
+        photoOutput = output
+        settings.edit { putString("photo_output", output.name) }
+        if (state == CameraState.READY && rawAvailable) {
+            cancelCountdown()
+            resetFocus()
+            configurePreview()
+        }
+    }
+
+    fun chooseJpegQuality(quality: JpegQuality) {
+        jpegQuality = quality
+        settings.edit { putString("jpeg_quality", quality.name) }
     }
 
     fun toggleFlash() {
@@ -636,7 +695,9 @@ internal class CameraSession(
             }
             if (panoramaSaving) return
         }
-        if (mode == CaptureMode.PHOTO && timer == 0 && (state == CameraState.READY || canQueuePhoto)) {
+        if (mode == CaptureMode.PHOTO && rawReader == null && timer == 0 &&
+            (state == CameraState.READY || canQueuePhoto)
+        ) {
             if (regularPhotos.offer(captureOrientation(), capturing = state == CameraState.TAKING_PHOTO)) {
                 takeNextQueuedPhoto()
             } else report("Finishing recent photos. Try again in a moment.")
@@ -691,6 +752,7 @@ internal class CameraSession(
         val output = reader ?: return
         val current = lens ?: return
         beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else orientation)
+        if (rawReader != null) rawCapture = RawCapture(current.characteristics, zoom)
         val capture = {
             if (hasFlash && flash && mode != CaptureMode.PANORAMA &&
                 current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
@@ -705,11 +767,12 @@ internal class CameraSession(
         else CaptureRequest.CONTROL_AE_MODE_ON
 
     private fun beginPhoto(orientation: Int) {
-        stillCapture = StillCapture(orientation, aspect, photoFilter)
+        stillCapture = StillCapture(orientation, aspect, photoFilter, jpegQuality)
         state = CameraState.TAKING_PHOTO
         val token = generation
         val timeout = Runnable {
             if (generation == token && state == CameraState.TAKING_PHOTO) {
+                if (finishRawPhoto(allowJpegOnly = true)) return@Runnable
                 if (mode == CaptureMode.PANORAMA) panorama.frameFailed()
                 configurePreview()
                 report("The camera didn’t finish taking the photo.")
@@ -721,6 +784,8 @@ internal class CameraSession(
 
     private fun clearPhoto() {
         stillCapture = null
+        rawCapture?.image?.close()
+        rawCapture = null
         photoTimeout?.let(handler::removeCallbacks)
         photoTimeout = null
     }
@@ -856,9 +921,11 @@ internal class CameraSession(
 
     private fun submitPhoto(device: CameraDevice, current: Lens, captureSession: CameraCaptureSession, output: ImageReader) {
         val attempt = photoTimeout ?: return
+        val rawSurface = rawReader?.surface
         try {
             val request = captureBuilder(device, current, CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(output.surface)
+                rawSurface?.let(::addTarget)
                 applyControls(this, video = false)
                 // Encode in sensor orientation so we can write the display rotation ourselves.
                 set(CaptureRequest.JPEG_ORIENTATION, 0)
@@ -883,6 +950,17 @@ internal class CameraSession(
                     failure: CaptureFailure,
                 ) {
                     if (!failure.wasImageCaptured()) photoFailed(session, attempt)
+                    else rawBufferLost(session, attempt)
+                }
+
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+                ) {
+                    if (session != this@CameraSession.session || photoTimeout !== attempt) return
+                    rawCapture?.let {
+                        it.result = result
+                        finishRawPhoto()
+                    }
                 }
 
                 override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) =
@@ -893,7 +971,9 @@ internal class CameraSession(
                     request: CaptureRequest,
                     target: Surface,
                     frameNumber: Long,
-                ) = photoFailed(session, attempt)
+                ) {
+                    if (target == rawSurface) rawBufferLost(session, attempt) else photoFailed(session, attempt)
+                }
             }, handler)
         } catch (error: Exception) {
             clearPhoto()
@@ -903,6 +983,14 @@ internal class CameraSession(
                 report("Couldn’t take the photo.", error)
                 takeNextQueuedPhoto()
             }
+        }
+    }
+
+    private fun rawBufferLost(captureSession: CameraCaptureSession, attempt: Runnable) {
+        if (captureSession != session || photoTimeout !== attempt) return
+        rawCapture?.let {
+            it.rawLost = true
+            finishRawPhoto()
         }
     }
 
@@ -1124,6 +1212,13 @@ internal class CameraSession(
         val device = camera ?: return
         val current = lens ?: return
         state = CameraState.LOADING
+        val rawSize = if (mode == CaptureMode.PHOTO && photoOutput == PhotoOutput.JPEG_AND_DNG) current.rawSize() else null
+        fun fallBackToJpeg(): Boolean {
+            if (rawSize == null) return false
+            rawRejected = rawRejected + current.deviceId
+            configurePreview()
+            return true
+        }
         try {
             val map = requireNotNull(current.characteristics[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP])
             if (Build.VERSION.SDK_INT >= 31 && nativeExtension != null) {
@@ -1143,7 +1238,13 @@ internal class CameraSession(
                 val output = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2)
                 reader = output
                 output.setOnImageAvailableListener(::onImage, handler)
-                extraOutputs = listOf(output.surface)
+                extraOutputs = if (rawSize == null) listOf(output.surface) else {
+                    val raw = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
+                    rawReader = raw
+                    raw.setOnImageAvailableListener(::onRawImage, handler)
+                    zoom = zoom.coerceAtLeast(minimumZoom(current))
+                    listOf(output.surface, raw.surface)
+                }
                 targetSize = jpeg
             } else {
                 extraOutputs = emptyList()
@@ -1151,13 +1252,21 @@ internal class CameraSession(
                     ?: Size(1280, 720)
             }
             configure(device, current, targetSize, extraOutputs, CameraDevice.TEMPLATE_PREVIEW,
-                "This lens couldn’t start in the selected mode.",
-                onFailure = { closeStreams(); state = CameraState.ERROR },
+                if (rawSize == null) "This lens couldn’t start in the selected mode."
+                else "RAW is unavailable on this lens. Saving JPEG instead.",
+                onFailure = {
+                    if (!fallBackToJpeg()) {
+                        closeStreams()
+                        state = CameraState.ERROR
+                    }
+                },
             ) {
                 state = CameraState.READY
             }
         } catch (error: Exception) {
-            if (!fallBackToSoftwarePortrait(error)) {
+            if (fallBackToJpeg()) {
+                report("RAW is unavailable on this lens. Saving JPEG instead.", error)
+            } else if (!fallBackToSoftwarePortrait(error)) {
                 closeStreams()
                 fail("Couldn’t prepare the camera preview.", error)
             }
@@ -1323,11 +1432,18 @@ internal class CameraSession(
 
     private fun onImage(output: ImageReader) {
         if (output != reader) return
+        val pending = rawCapture
         val jpeg = output.acquireNextImage()?.use { image ->
+            pending?.jpegTimestamp = image.timestamp
             val buffer = image.planes.first().buffer
             ByteArray(buffer.remaining()).also(buffer::get)
         } ?: return
-        val (orientation, selectedAspect, selectedFilter) = stillCapture ?: return
+        val (orientation, selectedAspect, selectedFilter, quality) = stillCapture ?: return
+        pending?.let {
+            it.jpeg = jpeg
+            finishRawPhoto()
+            return
+        }
         clearPhoto()
         if (state == CameraState.TAKING_PHOTO) state = CameraState.READY
         if (mode == CaptureMode.PANORAMA) {
@@ -1338,7 +1454,7 @@ internal class CameraSession(
             regularPhotos.savingStarted()
             photoIo.execute {
                 val result = runCatching {
-                    store.savePhoto(processPhotoJpeg(jpeg, selectedAspect, selectedFilter), orientation)
+                    store.savePhoto(processPhotoJpeg(jpeg, selectedAspect, selectedFilter, quality), orientation)
                 }
                 handler.post {
                     regularPhotos.savingFinished()
@@ -1351,10 +1467,11 @@ internal class CameraSession(
         val blurPortrait = mode == CaptureMode.PORTRAIT && extensionSession == null
         io.execute {
             runCatching {
-                val framed = processPhotoJpeg(jpeg, selectedAspect, if (blurPortrait) PhotoFilter.ORIGINAL else selectedFilter)
+                val framed = if (blurPortrait) processPhotoJpeg(jpeg, selectedAspect)
+                    else processPhotoJpeg(jpeg, selectedAspect, selectedFilter, quality)
                 val portrait = if (blurPortrait) runCatching { softwarePortrait.render(framed, orientation) } else null
                 val finished = if (blurPortrait) {
-                    processPhotoJpeg(portrait?.getOrNull() ?: framed, filter = selectedFilter)
+                    processPhotoJpeg(portrait?.getOrNull() ?: framed, filter = selectedFilter, quality = quality)
                 } else framed
                 val saved = store.savePhoto(finished, orientation)
                 handler.post {
@@ -1368,6 +1485,66 @@ internal class CameraSession(
                 }
             }.onFailure { error -> handler.post { report("Couldn’t save the photo.", error) } }
         }
+    }
+
+    private fun onRawImage(output: ImageReader) {
+        if (output != rawReader) return
+        val image = output.acquireNextImage() ?: return
+        val pending = rawCapture
+        if (pending == null || pending.rawLost) {
+            image.close()
+            return
+        }
+        pending.image?.close()
+        pending.image = image
+        finishRawPhoto()
+    }
+
+    private fun finishRawPhoto(allowJpegOnly: Boolean = false): Boolean {
+        val pending = rawCapture ?: return false
+        val jpeg = pending.jpeg ?: return false
+        val photo = stillCapture ?: return false
+        val metadata = pending.result
+        val timestamp = metadata?.get(CaptureResult.SENSOR_TIMESTAMP)
+        val raw = pending.image?.takeIf { it.timestamp == timestamp && pending.jpegTimestamp == timestamp }
+        if (raw == null && !allowJpegOnly && !pending.rawLost) return false
+        if (raw != null) pending.image = null
+        clearPhoto()
+        val token = generation
+        val name = "PK_${System.currentTimeMillis()}_RAW"
+        io.execute {
+            var rawError: Throwable? = null
+            val result = runCatching {
+                val rendered = processPhotoJpeg(jpeg, photo.aspect, photo.filter, photo.quality)
+                val saved = store.savePairedJpeg(name, rendered, photo.orientation)
+                if (raw == null || metadata == null) return@runCatching saved
+                val original = runCatching {
+                    val recipe = JSONObject()
+                        .put("format", "PkCamera edit")
+                        .put("version", 2)
+                        .put("filter", photo.filter.editRecipe())
+                        .put("centerCropRatio", photo.aspect.ratio.toDouble())
+                        .put("zoom", pending.zoom.toDouble())
+                    store.saveDng(name) { stream ->
+                        DngCreator(pending.characteristics, metadata).use { dng ->
+                            dng.setOrientation(exifOrientation(photo.orientation))
+                            dng.setDescription(recipe.toString())
+                            dng.writeImage(stream, raw)
+                        }
+                    }
+                }.onFailure { rawError = it }.getOrNull()
+                saved.copy(rawOriginal = original)
+            }
+            raw?.close()
+            handler.post {
+                if (token == generation && state == CameraState.TAKING_PHOTO) state = CameraState.READY
+                result.onSuccess { saved ->
+                    didSave(saved)
+                    if (saved.rawOriginal == null) report("Saved JPEG. Couldn’t save the DNG original.", rawError)
+                }.onFailure { report("Couldn’t save the photo.", it) }
+            }
+        }
+        return true
     }
 
     private fun didSave(capture: SavedCapture) {
@@ -1456,6 +1633,7 @@ internal class CameraSession(
     private fun closeDevice() {
         panorama.cancel()
         cancelCountdown()
+        finishRawPhoto(allowJpegOnly = true)
         finishRecording(save = true, restorePreview = false)
         closeStreams()
         camera?.let { closeOnWorker(it::close) }
@@ -1480,16 +1658,18 @@ internal class CameraSession(
         val oldSession = session
         val oldExtension = extensionSession
         val oldReader = reader
+        val oldRawReader = rawReader
         val oldPreview = preview
         session = null
         highSpeed = null
         extensionSession = null
         repeating = null
         reader = null
+        rawReader = null
         clearPhoto()
         preview = null
         previewSize = null
-        if (oldSession == null && oldExtension == null && oldReader == null && oldPreview == null) return null
+        if (oldSession == null && oldExtension == null && oldReader == null && oldRawReader == null && oldPreview == null) return null
         return {
             try {
                 oldSession?.close()
@@ -1498,6 +1678,8 @@ internal class CameraSession(
                 Log.w(TAG, "Could not close camera session", error)
             } finally {
                 oldReader?.close()
+                // A DNG write may still hold an acquired image from this reader.
+                oldRawReader?.let { raw -> io.execute(raw::close) }
                 oldPreview?.release()
             }
         }

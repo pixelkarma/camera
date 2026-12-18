@@ -43,7 +43,7 @@ internal class PanoramaProcessor(
         }
     }
 
-    fun finish() {
+    fun finish(quality: JpegQuality) {
         val job = sweep ?: return
         job.finished = true
         preview = null
@@ -51,7 +51,7 @@ internal class PanoramaProcessor(
         worker.execute {
             val result = runCatching {
                 job.failure?.let { throw it }
-                savePhoto(job.stitcher.jpeg(), job.stitcher.orientation)
+                savePhoto(job.stitcher.jpeg(quality), job.stitcher.orientation)
             }
             job.stitcher.close()
             handler.post {

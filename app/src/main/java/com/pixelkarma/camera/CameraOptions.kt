@@ -24,6 +24,14 @@ internal enum class GalleryDestination(val label: String) {
     ANDROID_DEFAULT("Android default"),
 }
 
+internal enum class PhotoOutput(val label: String) {
+    JPEG("JPEG"), JPEG_AND_DNG("JPEG + DNG")
+}
+
+internal enum class JpegQuality(val label: String, val compression: Int?) {
+    HIGH("High", null), MEDIUM("Medium", 85), SMALL("Small", 70)
+}
+
 internal data class VideoProfile(val size: Size, val fps: Int, val range: Range<Int>?) {
     val label: String get() = "${size.height}p · $fps fps"
 }
@@ -81,15 +89,16 @@ internal fun processPhotoJpeg(
     jpeg: ByteArray,
     aspect: PhotoAspect? = null,
     filter: PhotoFilter = PhotoFilter.ORIGINAL,
+    quality: JpegQuality = JpegQuality.HIGH,
 ): ByteArray {
-    if (aspect == null && filter == PhotoFilter.ORIGINAL) return jpeg
+    if (aspect == null && filter == PhotoFilter.ORIGINAL && quality.compression == null) return jpeg
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
     require(bounds.outWidth > 0 && bounds.outHeight > 0)
     val sourceRatio = bounds.outWidth.toFloat() / bounds.outHeight
     val target = aspect?.let { if (sourceRatio >= 1f) it.ratio else 1f / it.ratio } ?: sourceRatio
     val crop = abs(sourceRatio - target) >= 0.005f
-    if (!crop && filter == PhotoFilter.ORIGINAL) return jpeg
+    if (!crop && filter == PhotoFilter.ORIGINAL && quality.compression == null) return jpeg
     val options = if (filter != PhotoFilter.ORIGINAL) BitmapFactory.Options().apply {
         inMutable = true
         inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
@@ -115,7 +124,9 @@ internal fun processPhotoJpeg(
     }
     try {
         filter.apply(graded)
-        return ByteArrayOutputStream().also { check(graded.compress(Bitmap.CompressFormat.JPEG, 96, it)) }.toByteArray()
+        return ByteArrayOutputStream().also {
+            check(graded.compress(Bitmap.CompressFormat.JPEG, quality.compression ?: 96, it))
+        }.toByteArray()
     } finally {
         graded.recycle()
     }

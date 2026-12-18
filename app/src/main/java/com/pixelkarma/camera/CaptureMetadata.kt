@@ -5,14 +5,16 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 
+internal fun exifOrientation(degrees: Int): Int = when (degrees) {
+    0 -> 1
+    90 -> 6
+    180 -> 3
+    270 -> 8
+    else -> error("Unsupported capture orientation: $degrees")
+}
+
 internal fun writeJpegWithOrientation(jpeg: ByteArray, degrees: Int, destination: OutputStream) {
-    val orientation = when (degrees) {
-        0 -> 1
-        90 -> 6
-        180 -> 3
-        270 -> 8
-        else -> error("Unsupported JPEG orientation: $degrees")
-    }
+    val orientation = exifOrientation(degrees)
     require(jpeg.size >= 4 && jpeg.unsigned(0) == 0xff && jpeg.unsigned(1) == 0xd8)
 
     val output = DataOutputStream(destination)

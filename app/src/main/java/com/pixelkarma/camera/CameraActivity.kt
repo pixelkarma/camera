@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.OrientationEventListener
+import android.view.Window
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -24,16 +25,29 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.abs
 
 private const val GALLERY_DESTINATION = "gallery_destination"
 private const val KEEP_AWAKE = "keep_awake"
+private const val SHOW_STATUS_BAR = "show_status_bar"
+
+internal fun Window.setCameraStatusBarVisible(visible: Boolean) {
+    val controller = WindowCompat.getInsetsController(this, decorView)
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.isAppearanceLightStatusBars = false
+    val statusBar = WindowInsetsCompat.Type.statusBars()
+    if (visible) controller.show(statusBar) else controller.hide(statusBar)
+}
 
 class CameraActivity : ComponentActivity() {
     private lateinit var camera: CameraSession
     private val settings by lazy { getSharedPreferences("camera", MODE_PRIVATE) }
     private var galleryDestination by mutableStateOf(GalleryDestination.IN_APP)
     private var keepAwake by mutableStateOf(true)
+    private var showStatusBar by mutableStateOf(false)
     private var permitted by mutableStateOf(false)
     private var resumed = false
     private var recordAfterPermission = false
@@ -79,7 +93,9 @@ class CameraActivity : ComponentActivity() {
         updateKeepAwakeFlag()
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
-        camera = CameraSession(this) { deviceOrientation }
+        showStatusBar = settings.getBoolean(SHOW_STATUS_BAR, false)
+        window.setCameraStatusBarVisible(showStatusBar)
+        camera = CameraSession(this, settings) { deviceOrientation }
         val savedDestination = settings.getString(GALLERY_DESTINATION, null)
         galleryDestination = GalleryDestination.entries.firstOrNull { it.name == savedDestination }
             ?: GalleryDestination.IN_APP
@@ -96,6 +112,8 @@ class CameraActivity : ComponentActivity() {
                         startVideo = ::requestVideo,
                         keepAwake = keepAwake,
                         setKeepAwake = ::saveKeepAwake,
+                        showStatusBar = showStatusBar,
+                        setShowStatusBar = ::saveShowStatusBar,
                         galleryDestination = galleryDestination,
                         setGalleryDestination = ::saveGalleryDestination,
                         openInAndroidViewer = ::openInAndroidViewer,
@@ -114,6 +132,11 @@ class CameraActivity : ComponentActivity() {
         permitted = hasPermission(Manifest.permission.CAMERA)
         if (permitted) camera.resume()
         startPendingRecording()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) window.setCameraStatusBarVisible(showStatusBar)
     }
 
     override fun onPause() {
@@ -167,6 +190,12 @@ class CameraActivity : ComponentActivity() {
     private fun updateKeepAwakeFlag() {
         if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun saveShowStatusBar(visible: Boolean) {
+        showStatusBar = visible
+        window.setCameraStatusBarVisible(visible)
+        settings.edit { putBoolean(SHOW_STATUS_BAR, visible) }
     }
 
     private fun openInAndroidViewer(capture: SavedCapture): Boolean {
