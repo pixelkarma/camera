@@ -10,7 +10,8 @@
     <application
         android:label="@string/app_name"
         android:theme="@style/Theme.PkCamera"
-        android:icon="@drawable/ic_camera">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher">
         <!-- The preview and control positions stay in portrait while their labels follow the sensor. -->
         <activity
             android:name=".CameraActivity"
