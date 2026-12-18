@@ -56,7 +56,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,7 +107,6 @@ private val OnAccent = Color(0xFF242A5F)
 private val RecordingRed = Color(0xFFFF646C)
 private val SlowMotionYellow = Color(0xFFFFC400)
 private val TimeLapsePurple = Color(0xFFC044FF)
-private const val ZoomSwipeDebounceMillis = 300L
 
 private enum class ViewfinderPanel { SETTINGS, FILTERS }
 
@@ -705,19 +703,9 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     val zoom = camera.zoom
     val lens = camera.lens
     val mode = camera.mode
-    var dragZoom by remember(lens, mode, zoom) { mutableStateOf<Float?>(null) }
+    var dragZoom by remember(camera, lens, mode, zoom) { mutableStateOf<Float?>(null) }
     val selectedZoom = dragZoom ?: zoom
     val active = slots.indices.minBy { abs(slots[it] - selectedZoom) }
-    LaunchedEffect(lens, mode, zoom, dragZoom) {
-        val target = dragZoom ?: return@LaunchedEffect
-        delay(ZoomSwipeDebounceMillis)
-        if (dragZoom == target) {
-            dragZoom = null
-            if (target != zoom && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
-                camera.updateZoom(target)
-            }
-        }
-    }
     val magnification = lens?.nativeMagnification ?: 1f
     val formatter = remember {
         NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
@@ -738,29 +726,38 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
         selectZoom(next)
         return true
     }
-    val swipeStep by rememberUpdatedState<(Int) -> Unit> { direction ->
-        nextPreset(dragZoom ?: camera.zoom, direction)?.let { next ->
-            view.cameraTick()
-            dragZoom = next
-        }
-    }
-
-    val swipe = Modifier.pointerInput(presets, compact) {
+    val swipe = Modifier.pointerInput(camera, presets, compact, lens, mode, zoom) {
         val threshold = 30.dp.toPx()
         var travel = 0f
+        val onDragEnd: () -> Unit = {
+            val target = dragZoom
+            dragZoom = null
+            if (target != null && target != zoom && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
+                camera.updateZoom(target)
+            }
+        }
         val onDrag: (PointerInputChange, Float) -> Unit = { change, amount ->
             change.consume()
             travel += if (compact) amount else -amount
             while (abs(travel) >= threshold) {
                 val direction = if (travel > 0) 1 else -1
-                swipeStep(direction)
+                nextPreset(dragZoom ?: zoom, direction)?.let { next ->
+                    view.cameraTick()
+                    dragZoom = next
+                }
                 travel -= direction * threshold
             }
         }
         if (compact) {
-            detectHorizontalDragGestures(onDragStart = { travel = 0f }, onHorizontalDrag = onDrag)
+            detectHorizontalDragGestures(
+                onDragStart = { travel = 0f }, onDragEnd = onDragEnd,
+                onDragCancel = { dragZoom = null }, onHorizontalDrag = onDrag,
+            )
         } else {
-            detectVerticalDragGestures(onDragStart = { travel = 0f }, onVerticalDrag = onDrag)
+            detectVerticalDragGestures(
+                onDragStart = { travel = 0f }, onDragEnd = onDragEnd,
+                onDragCancel = { dragZoom = null }, onVerticalDrag = onDrag,
+            )
         }
     }.semantics {
         contentDescription = "Zoom ${display(selectedZoom)}"
