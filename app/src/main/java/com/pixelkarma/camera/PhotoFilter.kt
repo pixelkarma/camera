@@ -42,7 +42,9 @@ internal enum class PhotoFilter(
         shadows = RgbOffset(6, 12, 24), highlights = RgbOffset(4, 0, -9), channelMix = 218),
     HOTWIRE("Hotwire", 0, 1.0f, tint = RgbOffset(92, -74, 34),
         shadows = RgbOffset(13, 7, 79), highlights = RgbOffset(19, -9, -110)),
+    MONO_SOFT("Mono Soft", saturation = 0, contrast = 0.88f),
     MONO("Mono", saturation = 0, contrast = 1.18f),
+    MONO_HARD("Mono Hard", saturation = 0, contrast = 1.48f),
     ;
 
     private val redLut = toneCurve(contrast, lift, tint.red, shadows.red, highlights.red)

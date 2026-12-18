@@ -18,14 +18,27 @@ class PhotoFilterTest {
 
     @Test
     fun monoRemovesColorAndPreservesAlpha() {
-        val pixels = intArrayOf(0x7F903010)
+        for (filter in listOf(PhotoFilter.MONO_SOFT, PhotoFilter.MONO, PhotoFilter.MONO_HARD)) {
+            val pixels = intArrayOf(0x7F903010)
 
-        PhotoFilter.MONO.apply(pixels)
+            filter.apply(pixels)
 
-        val result = pixels.single()
-        assertEquals(0x7F, result ushr 24)
-        assertEquals(result ushr 16 and 255, result ushr 8 and 255)
-        assertEquals(result ushr 8 and 255, result and 255)
+            val result = pixels.single()
+            assertEquals(0x7F, result ushr 24)
+            assertEquals(result ushr 16 and 255, result ushr 8 and 255)
+            assertEquals(result ushr 8 and 255, result and 255)
+        }
+    }
+
+    @Test
+    fun monoVariantsBracketRegularContrast() {
+        val tones = intArrayOf(0xFF404040.toInt(), 0xFF808080.toInt(), 0xFFBFBFBF.toInt())
+        val (soft, regular, hard) = listOf(PhotoFilter.MONO_SOFT, PhotoFilter.MONO, PhotoFilter.MONO_HARD)
+            .map { filter -> tones.copyOf().also { filter.apply(it) }.map { it and 255 } }
+
+        assertTrue(soft[0] > regular[0] && regular[0] > hard[0])
+        assertEquals(listOf(128, 128, 128), listOf(soft[1], regular[1], hard[1]))
+        assertTrue(soft[2] < regular[2] && regular[2] < hard[2])
     }
 
     @Test
