@@ -22,6 +22,7 @@ internal enum class PhotoAspect(val label: String, val ratio: Float) {
 internal enum class GalleryDestination(val label: String) {
     IN_APP("In-app gallery"),
     ANDROID_DEFAULT("Android default"),
+    PKGALLERY("PkGallery"),
 }
 
 internal enum class PhotoOutput(val label: String) {

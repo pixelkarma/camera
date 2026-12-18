@@ -202,6 +202,7 @@ class CameraActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(capture.uri, capture.mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (galleryDestination == GalleryDestination.PKGALLERY) setPackage("com.pixelkarma.pkgallery")
         }
         val opened = try {
             startActivity(intent)
@@ -212,7 +213,8 @@ class CameraActivity : ComponentActivity() {
             false
         }
         if (!opened) {
-            Toast.makeText(this, "Couldn’t open the Android viewer. Opening the in-app gallery.", Toast.LENGTH_SHORT).show()
+            val viewer = if (galleryDestination == GalleryDestination.PKGALLERY) "PkGallery" else "the Android viewer"
+            Toast.makeText(this, "Couldn’t open $viewer. Opening the in-app gallery.", Toast.LENGTH_SHORT).show()
         }
         return opened
     }
