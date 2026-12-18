@@ -20,6 +20,11 @@ internal enum class PhotoAspect(val label: String, val ratio: Float) {
 
 internal enum class PhotoFlash(val label: String) { OFF("Off"), AUTO("Auto"), ON("On") }
 
+internal enum class GalleryDestination(val label: String) {
+    IN_APP("In-app gallery"),
+    ANDROID_DEFAULT("Android default"),
+}
+
 internal data class VideoProfile(val size: Size, val fps: Int, val range: Range<Int>?) {
     val label: String get() = "${size.height}p · $fps fps"
 }

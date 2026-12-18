@@ -1,6 +1,7 @@
 package com.pixelkarma.camera
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -8,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.OrientationEventListener
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -23,9 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import kotlin.math.abs
 
+private const val GALLERY_DESTINATION = "gallery_destination"
+
 class CameraActivity : ComponentActivity() {
     private lateinit var camera: CameraSession
     private val settings by lazy { getSharedPreferences("camera", MODE_PRIVATE) }
+    private var galleryDestination by mutableStateOf(GalleryDestination.IN_APP)
     private var permitted by mutableStateOf(false)
     private var resumed = false
     private var recordAfterPermission = false
@@ -70,6 +75,9 @@ class CameraActivity : ComponentActivity() {
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         camera = CameraSession(this) { deviceOrientation }
+        val savedDestination = settings.getString(GALLERY_DESTINATION, null)
+        galleryDestination = GalleryDestination.entries.firstOrNull { it.name == savedDestination }
+            ?: GalleryDestination.IN_APP
         permitted = hasPermission(Manifest.permission.CAMERA)
         setContent {
             LaunchedEffect(camera.state) { startPendingRecording() }
@@ -81,6 +89,9 @@ class CameraActivity : ComponentActivity() {
                         tilt = if (camera.level) levelTilt else 0f,
                         levelMovementAt = if (camera.level) levelMovementAt else 0L,
                         startVideo = ::requestVideo,
+                        galleryDestination = galleryDestination,
+                        setGalleryDestination = ::saveGalleryDestination,
+                        openInAndroidViewer = ::openInAndroidViewer,
                     )
                 } else {
                     PermissionScreen(-deviceOrientation.toFloat(), ::requestCamera)
@@ -133,6 +144,30 @@ class CameraActivity : ComponentActivity() {
             settings.edit { putBoolean("asked_for_audio", true) }
             microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    private fun saveGalleryDestination(destination: GalleryDestination) {
+        galleryDestination = destination
+        settings.edit { putString(GALLERY_DESTINATION, destination.name) }
+    }
+
+    private fun openInAndroidViewer(capture: SavedCapture): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(capture.uri, capture.mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val opened = try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!opened) {
+            Toast.makeText(this, "Couldn’t open the Android viewer. Opening the in-app gallery.", Toast.LENGTH_SHORT).show()
+        }
+        return opened
     }
 
     private fun startPendingRecording() {

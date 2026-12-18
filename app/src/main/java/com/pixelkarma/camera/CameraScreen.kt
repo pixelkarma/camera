@@ -138,6 +138,9 @@ internal fun CameraScreen(
     tilt: Float,
     levelMovementAt: Long,
     startVideo: () -> Unit,
+    galleryDestination: GalleryDestination,
+    setGalleryDestination: (GalleryDestination) -> Unit,
+    openInAndroidViewer: (SavedCapture) -> Boolean,
 ) {
     val recording = camera.state == CameraState.RECORDING
     val ready = camera.state == CameraState.READY
@@ -226,10 +229,16 @@ internal fun CameraScreen(
                 }
                 Box(Modifier.fillMaxWidth().height(if (compact) 70.dp else 100.dp)) {
                     CaptureThumbnail(
-                        camera.lastCapture, configurable && !camera.panoramaActive, { showCaptures = true },
-                        Modifier.align(Alignment.BottomStart),
+                        capture = camera.lastCapture,
+                        enabled = configurable && !camera.panoramaActive,
+                        open = { capture ->
+                            if (galleryDestination == GalleryDestination.IN_APP || !openInAndroidViewer(capture)) {
+                                showCaptures = true
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.BottomStart),
                     )
-                    SettingsControl(camera, Modifier.align(Alignment.BottomEnd))
+                    SettingsControl(camera, galleryDestination, setGalleryDestination, Modifier.align(Alignment.BottomEnd))
                     Box(Modifier.align(Alignment.TopCenter)) {
                         Shutter(
                             mode = camera.mode,
@@ -668,7 +677,12 @@ private fun RecordingTimer(start: Long, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun CaptureThumbnail(capture: SavedCapture?, enabled: Boolean, open: () -> Unit, modifier: Modifier) {
+private fun CaptureThumbnail(
+    capture: SavedCapture?,
+    enabled: Boolean,
+    open: (SavedCapture) -> Unit,
+    modifier: Modifier,
+) {
     val resolver = LocalContext.current.contentResolver
     val thumbnail by produceState<android.graphics.Bitmap?>(null, capture) {
         value = if (capture == null) null else withContext(Dispatchers.IO) {
@@ -680,9 +694,9 @@ private fun CaptureThumbnail(capture: SavedCapture?, enabled: Boolean, open: () 
             .combinedClickable(
                 enabled = enabled && capture != null,
                 role = Role.Button,
-                onClick = withCameraTick(open),
-                onClickLabel = "Open session gallery",
-            ).semantics { contentDescription = if (capture == null) "No captures this session" else "Session gallery" },
+                onClick = withCameraTick { capture?.let(open) },
+                onClickLabel = "Open latest capture",
+            ).semantics { contentDescription = if (capture == null) "No captures this session" else "Latest capture" },
         contentAlignment = Alignment.Center,
     ) {
         val bitmap = thumbnail

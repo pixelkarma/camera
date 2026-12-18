@@ -13,11 +13,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
@@ -37,6 +42,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
@@ -46,7 +52,12 @@ private enum class SettingsTab(val title: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifier) {
+internal fun SettingsControl(
+    camera: CameraSession,
+    galleryDestination: GalleryDestination,
+    setGalleryDestination: (GalleryDestination) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     var expanded by remember { mutableStateOf(false) }
     var tab by remember { mutableStateOf(SettingsTab.PHOTO) }
     val recording = camera.state == CameraState.RECORDING
@@ -128,12 +139,48 @@ internal fun SettingsControl(camera: CameraSession, modifier: Modifier = Modifie
                     SettingsTab.VIEWFINDER -> {
                         SettingSwitch("Grid", camera.grid, true) { camera.grid = it }
                         SettingSwitch("Level", camera.level, true) { camera.level = it }
+                        GalleryDestinationSetting(galleryDestination, setGalleryDestination)
                         TextButton(
                             enabled = ready && camera.focusAvailable,
                             onClick = withCameraTick { expanded = false; camera.focusCenter() },
                         ) { Text("Focus center") }
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GalleryDestinationSetting(current: GalleryDestination, select: (GalleryDestination) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = {
+            if (it) view.cameraTick()
+            expanded = it
+        },
+    ) {
+        OutlinedTextField(
+            value = current.label,
+            onValueChange = {},
+            modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
+            readOnly = true,
+            label = { Text("Open thumbnail in") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+        )
+        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            GalleryDestination.entries.forEach { destination ->
+                DropdownMenuItem(
+                    text = { Text(destination.label) },
+                    onClick = withCameraTick {
+                        select(destination)
+                        expanded = false
+                    },
+                    modifier = Modifier.semantics { selected = destination == current },
+                )
             }
         }
     }
