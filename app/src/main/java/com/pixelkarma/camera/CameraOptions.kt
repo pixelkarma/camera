@@ -16,10 +16,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal enum class PhotoAspect(val label: String, val ratio: Float) {
-    STANDARD("4:3", 4f / 3), WIDE("16:9", 16f / 9), SQUARE("1:1", 1f)
+    WIDE("16:9", 16f / 9), STANDARD("4:3", 4f / 3), SQUARE("1:1", 1f), XPAN("XPan", 65f / 24)
 }
-
-internal enum class PhotoFlash(val label: String) { OFF("Off"), AUTO("Auto"), ON("On") }
 
 internal enum class GalleryDestination(val label: String) {
     IN_APP("In-app gallery"),

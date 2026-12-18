@@ -103,9 +103,7 @@ internal class CameraSession(
     private var meteringRegion: MeteringRectangle? = null
     private var flashDecision: Runnable? = null
 
-    var flash by mutableStateOf(PhotoFlash.OFF)
-        private set
-    var torch by mutableStateOf(false)
+    var flash by mutableStateOf(false)
         private set
     var timer by mutableIntStateOf(0)
         private set
@@ -192,6 +190,8 @@ internal class CameraSession(
     }
 
     val hasFlash: Boolean get() = lens?.characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+    val canToggleFlash: Boolean get() = hasFlash && nativeExtension == null && mode != CaptureMode.PANORAMA &&
+        (state == CameraState.READY || state == CameraState.RECORDING)
     val exposureRange get() = lens?.characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
     val acceptsAudio get() = mode == CaptureMode.PHOTO || mode == CaptureMode.VIDEO
 
@@ -374,15 +374,9 @@ internal class CameraSession(
         refreshRepeating()
     }
 
-    fun setPhotoFlash(next: PhotoFlash) {
-        if (!hasFlash || state != CameraState.READY) return
-        flash = next
-        refreshRepeating()
-    }
-
-    fun toggleTorch() {
-        if (!hasFlash || (state != CameraState.READY && state != CameraState.RECORDING)) return
-        torch = !torch
+    fun toggleFlash() {
+        if (!canToggleFlash) return
+        flash = !flash
         refreshRepeating()
     }
 
@@ -418,10 +412,6 @@ internal class CameraSession(
     fun hideFocusIndicator() {
         if (focusLocked || state != CameraState.READY) return
         resumeContinuousFocus()
-    }
-
-    fun focusCenter() {
-        texture?.let { focusAt(it.width / 2f, it.height / 2f, lock = false, feedback = false) }
     }
 
     fun unlockFocus() {
@@ -478,7 +468,7 @@ internal class CameraSession(
         exposure = 0
     }
 
-    private fun focusAt(x: Float, y: Float, lock: Boolean, feedback: Boolean = true) {
+    private fun focusAt(x: Float, y: Float, lock: Boolean) {
         val current = lens ?: return
         val view = texture ?: return
         val builder = repeating ?: return
@@ -499,7 +489,7 @@ internal class CameraSession(
         val area = previewMeteringArea(
             horizontal, vertical, current.front, current.sensorOrientation, crop, size.width.toFloat() / size.height,
         )
-        if (feedback) view.cameraTick()
+        view.cameraTick()
         val autofocus = supportsTapFocus(current)
         clearFocusAttempt()
         meteringRegion = MeteringRectangle(area.left, area.top, area.width, area.height, MeteringRectangle.METERING_WEIGHT_MAX)
@@ -702,7 +692,7 @@ internal class CameraSession(
         val current = lens ?: return
         beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else orientation)
         val capture = {
-            if (hasFlash && flash != PhotoFlash.OFF && mode != CaptureMode.PANORAMA &&
+            if (hasFlash && flash && mode != CaptureMode.PANORAMA &&
                 current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
             ) {
                 prepareFlash(captureSession) { submitPhoto(device, current, captureSession, output) }
@@ -711,11 +701,8 @@ internal class CameraSession(
         if (focusAttempt != null) waitForFocus = capture else capture()
     }
 
-    private fun flashAeMode(): Int = when (flash) {
-        PhotoFlash.OFF -> CaptureRequest.CONTROL_AE_MODE_ON
-        PhotoFlash.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-        PhotoFlash.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-    }
+    private fun flashAeMode(): Int = if (flash) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+        else CaptureRequest.CONTROL_AE_MODE_ON
 
     private fun beginPhoto(orientation: Int) {
         stillCapture = StillCapture(orientation, aspect, photoFilter)
@@ -875,7 +862,7 @@ internal class CameraSession(
                 applyControls(this, video = false)
                 // Encode in sensor orientation so we can write the display rotation ourselves.
                 set(CaptureRequest.JPEG_ORIENTATION, 0)
-                if (hasFlash && flash == PhotoFlash.ON &&
+                if (hasFlash && flash &&
                     current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]
                         ?.contains(CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH) != true &&
                     mode != CaptureMode.PANORAMA
@@ -941,7 +928,7 @@ internal class CameraSession(
     }
 
     fun startVideo(withAudio: Boolean) {
-        if (state != CameraState.READY || (!mode.video && (mode != CaptureMode.PHOTO || timer != 0))) return
+        if (state != CameraState.READY || (!mode.video && mode != CaptureMode.PHOTO)) return
         if (countdown > 0) {
             cancelCountdown()
             return
@@ -1222,7 +1209,7 @@ internal class CameraSession(
                         val builder = captureBuilder(device, current, template).apply {
                             addTarget(surface)
                             if (video) extraOutputs.forEach(::addTarget)
-                            applyControls(this, video)
+                            applyControls(this, video = video || mode.video)
                             profile?.range?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                         }
                         repeating = builder
@@ -1307,7 +1294,7 @@ internal class CameraSession(
             else if (available?.contains(CaptureRequest.CONTROL_AE_MODE_ON) == true) {
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             }
-            builder.set(CaptureRequest.FLASH_MODE, if (video && torch) CaptureRequest.FLASH_MODE_TORCH
+            builder.set(CaptureRequest.FLASH_MODE, if (video && flash) CaptureRequest.FLASH_MODE_TORCH
                 else CaptureRequest.FLASH_MODE_OFF)
         }
         applyZoom(builder)
@@ -1421,12 +1408,13 @@ internal class CameraSession(
         return SizeF(streamWidth * scale, streamHeight * scale)
     }
 
-    fun sampleViewfinder(maximumEdge: Int = 480): ViewfinderAssistFrame? {
+    fun sampleViewfinder(maximumEdge: Int = 480, letterboxOnly: Boolean = false): ViewfinderAssistFrame? {
         if (!active || reviewing || (state != CameraState.READY && state != CameraState.RECORDING)) return null
         val view = texture?.takeIf { it.isAvailable } ?: return null
         val size = previewSize ?: return null
         val current = lens ?: return null
         val clip = view.clipBounds ?: return null
+        if (letterboxOnly && clip.width() >= view.width && clip.height() >= view.height) return null
         val placement = previewPlacement(view, size, current) ?: return null
         val scale = min(1f, maximumEdge / max(placement.width, placement.height))
         val bitmap = try {

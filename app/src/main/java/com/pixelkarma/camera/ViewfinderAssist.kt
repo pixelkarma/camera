@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.unit.IntOffset
@@ -26,10 +27,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 @Composable
-internal fun CameraViewfinder(camera: CameraSession, showEffects: Boolean) {
+internal fun CameraViewfinder(camera: CameraSession, showEffects: Boolean, updateLetterbox: Boolean) {
     val state = camera.state
     val live = showEffects && (state == CameraState.READY || state == CameraState.RECORDING ||
         state == CameraState.TAKING_PHOTO)
@@ -40,6 +42,7 @@ internal fun CameraViewfinder(camera: CameraSession, showEffects: Boolean) {
     )
     var useSoftware by remember { mutableStateOf(Build.VERSION.SDK_INT < 33) }
     val renderer = if (Build.VERSION.SDK_INT >= 33) remember { GpuViewfinder() } else null
+    ViewfinderLetterbox(camera, effects.filter, updateLetterbox)
     AndroidView(
         factory = { camera.previewView() },
         modifier = Modifier.fillMaxSize(),
@@ -54,6 +57,60 @@ internal fun CameraViewfinder(camera: CameraSession, showEffects: Boolean) {
         },
     )
     if (useSoftware && effects.enabled) SampledViewfinderOverlay(camera, effects)
+}
+
+@Composable
+private fun ViewfinderLetterbox(camera: CameraSession, filter: PhotoFilter, updating: Boolean) {
+    var backdrop by remember(camera) { mutableStateOf<ViewfinderAssistFrame?>(null) }
+    LaunchedEffect(camera, filter, updating) {
+        if (!updating) return@LaunchedEffect
+        while (isActive) {
+            if (camera.state == CameraState.READY || camera.state == CameraState.RECORDING) {
+                backdrop = camera.sampleViewfinder(maximumEdge = 48, letterboxOnly = true)?.let { frame ->
+                    try {
+                        withContext(Dispatchers.Default) { frame.blurLetterbox(filter) }
+                    } finally {
+                        frame.bitmap.recycle()
+                    }
+                }?.takeIf(camera::isCurrentViewfinderFrame)
+            }
+            delay(180)
+        }
+    }
+    Canvas(Modifier.fillMaxSize()) {
+        val frame = backdrop ?: return@Canvas
+        if (!camera.isCurrentViewfinderFrame(frame) ||
+            frame.viewSize.width != size.width.roundToInt() || frame.viewSize.height != size.height.roundToInt()
+        ) return@Canvas
+        val bitmap = frame.bitmap
+        val scale = max(size.width / bitmap.width, size.height / bitmap.height)
+        val width = (bitmap.width * scale).roundToInt()
+        val height = (bitmap.height * scale).roundToInt()
+        val clip = frame.clip
+        clipRect(clip.left.toFloat(), clip.top.toFloat(), clip.right.toFloat(), clip.bottom.toFloat(), ClipOp.Difference) {
+            drawImage(
+                image = bitmap.asImageBitmap(),
+                dstOffset = IntOffset((size.width.roundToInt() - width) / 2, (size.height.roundToInt() - height) / 2),
+                dstSize = IntSize(width, height),
+                alpha = 0.45f,
+            )
+        }
+    }
+}
+
+private fun ViewfinderAssistFrame.blurLetterbox(filter: PhotoFilter): ViewfinderAssistFrame {
+    val width = bitmap.width
+    val height = bitmap.height
+    val pixels = IntArray(width * height)
+    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+    filter.apply(pixels)
+    val blurred = IntArray(pixels.size) { 0xFF000000.toInt() }
+    for (shift in listOf(16, 8, 0)) {
+        val channel = IntArray(pixels.size) { pixels[it] ushr shift and 255 }
+        val smoothed = boxBlur(channel, width, height, radius = 6)
+        for (index in blurred.indices) blurred[index] = blurred[index] or (smoothed[index] shl shift)
+    }
+    return copy(bitmap = Bitmap.createBitmap(blurred, width, height, Bitmap.Config.ARGB_8888))
 }
 
 internal data class ViewfinderEffects(val peaking: Boolean, val zebraPercent: Int?, val filter: PhotoFilter) {

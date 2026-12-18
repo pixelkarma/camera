@@ -27,11 +27,13 @@ import androidx.core.content.edit
 import kotlin.math.abs
 
 private const val GALLERY_DESTINATION = "gallery_destination"
+private const val KEEP_AWAKE = "keep_awake"
 
 class CameraActivity : ComponentActivity() {
     private lateinit var camera: CameraSession
     private val settings by lazy { getSharedPreferences("camera", MODE_PRIVATE) }
     private var galleryDestination by mutableStateOf(GalleryDestination.IN_APP)
+    private var keepAwake by mutableStateOf(true)
     private var permitted by mutableStateOf(false)
     private var resumed = false
     private var recordAfterPermission = false
@@ -73,7 +75,8 @@ class CameraActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        keepAwake = settings.getBoolean(KEEP_AWAKE, true)
+        updateKeepAwakeFlag()
         enableEdgeToEdge(SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         camera = CameraSession(this) { deviceOrientation }
@@ -91,6 +94,8 @@ class CameraActivity : ComponentActivity() {
                         tilt = if (camera.level) levelTilt else 0f,
                         levelMovementAt = if (camera.level) levelMovementAt else 0L,
                         startVideo = ::requestVideo,
+                        keepAwake = keepAwake,
+                        setKeepAwake = ::saveKeepAwake,
                         galleryDestination = galleryDestination,
                         setGalleryDestination = ::saveGalleryDestination,
                         openInAndroidViewer = ::openInAndroidViewer,
@@ -151,6 +156,17 @@ class CameraActivity : ComponentActivity() {
     private fun saveGalleryDestination(destination: GalleryDestination) {
         galleryDestination = destination
         settings.edit { putString(GALLERY_DESTINATION, destination.name) }
+    }
+
+    private fun saveKeepAwake(enabled: Boolean) {
+        keepAwake = enabled
+        updateKeepAwakeFlag()
+        settings.edit { putBoolean(KEEP_AWAKE, enabled) }
+    }
+
+    private fun updateKeepAwakeFlag() {
+        if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun openInAndroidViewer(capture: SavedCapture): Boolean {

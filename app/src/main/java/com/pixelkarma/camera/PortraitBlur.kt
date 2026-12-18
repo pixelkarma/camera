@@ -69,7 +69,7 @@ internal fun blurPortraitBackground(
     return overlay
 }
 
-private fun boxBlur(input: IntArray, width: Int, height: Int, radius: Int): IntArray {
+internal fun boxBlur(input: IntArray, width: Int, height: Int, radius: Int): IntArray {
     val horizontal = IntArray(input.size)
     val result = IntArray(input.size)
     for (y in 0 until height) blurLine(input, horizontal, y * width, 1, width, radius)

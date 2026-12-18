@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -20,14 +21,19 @@ import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -51,6 +57,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,6 +87,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -100,6 +108,9 @@ private val OnAccent = Color(0xFF242A5F)
 private val RecordingRed = Color(0xFFFF646C)
 private val SlowMotionYellow = Color(0xFFFFC400)
 private val TimeLapsePurple = Color(0xFFC044FF)
+private const val ZoomSwipeDebounceMillis = 300L
+
+private enum class ViewfinderPanel { SETTINGS, FILTERS }
 
 @Composable
 internal fun PkCameraTheme(content: @Composable () -> Unit) {
@@ -137,6 +148,8 @@ internal fun CameraScreen(
     tilt: Float,
     levelMovementAt: Long,
     startVideo: () -> Unit,
+    keepAwake: Boolean,
+    setKeepAwake: (Boolean) -> Unit,
     galleryDestination: GalleryDestination,
     setGalleryDestination: (GalleryDestination) -> Unit,
     openInAndroidViewer: (SavedCapture) -> Boolean,
@@ -159,6 +172,7 @@ internal fun CameraScreen(
         }
     }
     var showCaptures by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf<ViewfinderPanel?>(null) }
     if (showCaptures) {
         DisposableEffect(camera) {
             camera.setReviewingCaptures(true)
@@ -175,13 +189,19 @@ internal fun CameraScreen(
     }
 
     Box(Modifier.fillMaxSize().background(Background)) {
-        CameraViewfinder(camera, showEffects = !showCaptures)
+        CameraViewfinder(camera, showEffects = !showCaptures, updateLetterbox = !showCaptures && panel == null)
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = shutterLight.value }.background(Color.White))
         ViewfinderGuides(camera, tilt, levelMovementAt)
-        if (focus != null && camera.focusAvailable && (ready || showPhotoControls)) FocusControls(camera, rotation)
-        Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)) {
-            if (recording) {
-                RecordingTimer(camera.recordingStart, Modifier.align(Alignment.TopCenter).padding(top = 8.dp))
+        if (panel == null && focus != null && camera.focusAvailable && (ready || showPhotoControls)) {
+            FocusControls(camera, rotation)
+        }
+        Box(
+            Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp)
+                .then(if (panel == null) Modifier else Modifier.clearAndSetSemantics {}),
+        ) {
+            Column(Modifier.align(Alignment.TopCenter), horizontalAlignment = Alignment.CenterHorizontally) {
+                ViewfinderTopControls(camera) { panel = ViewfinderPanel.FILTERS }
+                if (recording) RecordingTimer(camera.recordingStart)
             }
             if (camera.countdown > 0) {
                 Text(camera.countdown.toString(), Modifier.align(Alignment.Center).rotate(rotation),
@@ -253,7 +273,7 @@ internal fun CameraScreen(
                         },
                         modifier = Modifier.align(Alignment.BottomStart),
                     )
-                    SettingsControl(camera, galleryDestination, setGalleryDestination, Modifier.align(Alignment.BottomEnd))
+                    SettingsButton(camera, { panel = ViewfinderPanel.SETTINGS }, Modifier.align(Alignment.BottomEnd))
                     Box(Modifier.align(Alignment.TopCenter)) {
                         Shutter(
                             mode = camera.mode,
@@ -282,6 +302,86 @@ internal fun CameraScreen(
                 }
             }
         }
+        CameraPanel("Settings", panel == ViewfinderPanel.SETTINGS, onClose = { panel = null }) {
+            CameraSettingsContent(camera, keepAwake, setKeepAwake, galleryDestination, setGalleryDestination)
+        }
+        CameraPanel("Filters", panel == ViewfinderPanel.FILTERS, onClose = { panel = null }) {
+            PhotoFilterGrid(camera)
+        }
+    }
+}
+
+@Composable
+private fun ViewfinderTopControls(camera: CameraSession, openFilters: () -> Unit) {
+    val ready = camera.state == CameraState.READY && !camera.panoramaActive
+    val recording = camera.state == CameraState.RECORDING
+    val timer = camera.timer
+    val toggleFlash = withCameraTick(camera::toggleFlash)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        ViewfinderTextButton(
+            "Flash", camera.flash && camera.hasFlash, camera.canToggleFlash,
+            Modifier.weight(1f).toggleable(
+                value = camera.flash && camera.hasFlash,
+                enabled = camera.canToggleFlash,
+                role = Role.Switch,
+                onValueChange = { toggleFlash() },
+            ),
+        )
+        ViewfinderTextButton(
+            if (timer == 0) "Timer" else "${timer}s", timer != 0, ready,
+            Modifier.weight(1f).semantics {
+                contentDescription = "Timer"
+                stateDescription = if (timer == 0) "Off" else "$timer seconds"
+            }.clickable(enabled = ready, role = Role.Button, onClick = withCameraTick {
+                val next = when (timer) {
+                    0 -> 3
+                    3 -> 10
+                    else -> 0
+                }
+                camera.chooseTimer(next)
+            }),
+        )
+        if (!camera.mode.video && camera.mode != CaptureMode.PANORAMA && !recording) {
+            Row(Modifier.weight(4f).selectableGroup()) {
+                PhotoAspect.entries.forEach { aspect ->
+                    val selected = camera.aspect == aspect
+                    ViewfinderTextButton(
+                        aspect.label, selected, ready,
+                        Modifier.weight(1f)
+                            .then(if (aspect == PhotoAspect.XPAN) Modifier.semantics {
+                                contentDescription = "XPan, 65 to 24"
+                            } else Modifier)
+                            .selectable(selected, enabled = ready, role = Role.RadioButton,
+                                onClick = withCameraTick { camera.setPhotoAspect(aspect) }),
+                    )
+                }
+            }
+        } else {
+            Spacer(Modifier.weight(4f))
+        }
+        val filterEnabled = ready || recording
+        ViewfinderTextButton(
+            "Filter", camera.photoFilter != PhotoFilter.ORIGINAL, filterEnabled,
+            Modifier.weight(1f).clickable(enabled = filterEnabled, role = Role.Button,
+                onClick = withCameraTick(openFilters)),
+        )
+    }
+}
+
+@Composable
+private fun ViewfinderTextButton(label: String, active: Boolean, enabled: Boolean, modifier: Modifier) {
+    val opacity = if (enabled) 1f else 0.5f
+    Box(modifier.heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
+        Text(
+            label,
+            Modifier.clip(CircleShape)
+                .background(if (active) Color.White.copy(alpha = opacity) else Color.Black.copy(alpha = 0.5f))
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            color = if (active) Color.Black else Color.White.copy(alpha = opacity),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -576,7 +676,7 @@ private fun Shutter(
                 onClickLabel = label,
                 onClick = onTap,
                 onLongClickLabel = "Start recording",
-                onLongClick = onHold.takeIf { !recording && mode == CaptureMode.PHOTO && timerSeconds == 0 },
+                onLongClick = onHold.takeIf { !recording && mode == CaptureMode.PHOTO },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -600,21 +700,41 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     val view = LocalView.current
     val slots = if (compact) presets else presets.asReversed()
     val zoom = camera.zoom
-    val active = slots.indices.minBy { abs(slots[it] - zoom) }
-    val magnification = camera.lens?.nativeMagnification ?: 1f
+    val lens = camera.lens
+    val mode = camera.mode
+    var pendingZoom by remember(lens, mode, zoom) { mutableStateOf<Float?>(null) }
+    val selectedZoom = pendingZoom ?: zoom
+    val active = slots.indices.minBy { abs(slots[it] - selectedZoom) }
+    LaunchedEffect(lens, mode, zoom, pendingZoom) {
+        val target = pendingZoom ?: return@LaunchedEffect
+        delay(ZoomSwipeDebounceMillis)
+        if (pendingZoom == target) {
+            pendingZoom = null
+            if (target != zoom && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
+                camera.updateZoom(target)
+            }
+        }
+    }
+    val magnification = lens?.nativeMagnification ?: 1f
     val formatter = remember {
         NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
     }
     fun display(ratio: Float): String = "${formatter.format(ratio * magnification)}×"
-    fun step(direction: Int): Boolean {
+    fun selectZoom(ratio: Float) {
+        pendingZoom = null
+        camera.updateZoom(ratio)
+    }
+    fun step(direction: Int, fromSwipe: Boolean): Boolean {
         if (camera.state == CameraState.TAKING_PHOTO) return false
-        val next = if (direction > 0) presets.firstOrNull { it > camera.zoom + 0.015f }
-            else presets.lastOrNull { it < camera.zoom - 0.015f }
+        val current = pendingZoom ?: camera.zoom
+        val next = if (direction > 0) presets.firstOrNull { it > current + 0.015f }
+            else presets.lastOrNull { it < current - 0.015f }
         if (next == null) return false
         view.cameraTick()
-        camera.updateZoom(next)
+        if (fromSwipe) pendingZoom = next else selectZoom(next)
         return true
     }
+    val swipeStep by rememberUpdatedState<(Int) -> Boolean> { step(it, fromSwipe = true) }
 
     val swipe = Modifier.pointerInput(presets) {
         val threshold = 30.dp.toPx()
@@ -625,16 +745,16 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
                 change.consume()
                 travel += amount
                 while (abs(travel) >= threshold) {
-                    if (travel < 0) { step(1); travel += threshold }
-                    else { step(-1); travel -= threshold }
+                    if (travel < 0) { swipeStep(1); travel += threshold }
+                    else { swipeStep(-1); travel -= threshold }
                 }
             },
         )
     }.semantics {
-        contentDescription = "Zoom ${display(zoom)}"
+        contentDescription = "Zoom ${display(selectedZoom)}"
         customActions = listOf(
-            CustomAccessibilityAction("Zoom in") { step(1) },
-            CustomAccessibilityAction("Zoom out") { step(-1) },
+            CustomAccessibilityAction("Zoom in") { step(1, fromSwipe = false) },
+            CustomAccessibilityAction("Zoom out") { step(-1, fromSwipe = false) },
         )
     }
 
@@ -655,13 +775,13 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
         if (compact) {
             Row {
                 slots.forEachIndexed { index, ratio ->
-                    ZoomPreset(display(ratio), index == active, rotation) { camera.updateZoom(ratio) }
+                    ZoomPreset(display(ratio), index == active, rotation) { selectZoom(ratio) }
                 }
             }
         } else {
             Column {
                 slots.forEachIndexed { index, ratio ->
-                    ZoomPreset(display(ratio), index == active, rotation) { camera.updateZoom(ratio) }
+                    ZoomPreset(display(ratio), index == active, rotation) { selectZoom(ratio) }
                 }
             }
         }
