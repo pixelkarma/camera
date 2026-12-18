@@ -79,7 +79,7 @@ internal class Panorama(
     private val handler: Handler,
     private val capture: () -> Unit,
     private val orientationAtStart: () -> Int,
-    private val onFrame: (PanoramaFrame, Int) -> Unit,
+    private val onFrame: (PanoramaFrame, Int, PhotoFilter) -> Unit,
     private val onFinish: () -> Unit,
     private val onCancel: () -> Unit,
     private val onActiveChange: () -> Unit,
@@ -172,9 +172,9 @@ internal class Panorama(
         } else finishSweep()
     }
 
-    fun add(jpeg: ByteArray) {
+    fun add(jpeg: ByteArray, filter: PhotoFilter) {
         if (!active || !waiting) return
-        onFrame(PanoramaFrame(jpeg, shotHeading), orientation)
+        onFrame(PanoramaFrame(jpeg, shotHeading), orientation, filter)
         lastCapturedHeading = shotHeading
         captured++
         waiting = false
@@ -268,7 +268,11 @@ internal class Panorama(
 internal fun panoramaAngleDifference(angle: Float, reference: Float): Float =
     (angle - reference + 540f) % 360f - 180f
 
-internal class PanoramaStitcher(val orientation: Int, private val focalRatio: Float) {
+internal class PanoramaStitcher(
+    val orientation: Int,
+    private val focalRatio: Float,
+    private val filter: PhotoFilter,
+) {
     private data class PositionedFrame(val bitmap: Bitmap, val x: Int, val y: Int)
 
     private val frames = ArrayDeque<PositionedFrame>()
@@ -347,12 +351,13 @@ internal class PanoramaStitcher(val orientation: Int, private val focalRatio: Fl
         }
     }
 
-    fun preview(): Bitmap = render(preview = true)
+    fun preview(): Bitmap = render(preview = true).also(filter::apply)
 
     fun jpeg(): ByteArray {
-        firstJpeg?.let { return it }
+        firstJpeg?.let { return processPhotoJpeg(it, filter = filter) }
         val result = render(preview = false)
         try {
+            filter.apply(result)
             return ByteArrayOutputStream().also {
                 check(result.compress(Bitmap.CompressFormat.JPEG, 93, it))
             }.toByteArray()

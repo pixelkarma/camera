@@ -94,7 +94,8 @@ internal class CameraSession(
     private var recorder: MediaRecorder? = null
     private var pendingVideo: SavedCapture? = null
     @Volatile private var generation = 0
-    private var photoOrientation: Int? = null
+    private data class StillCapture(val orientation: Int, val aspect: PhotoAspect, val filter: PhotoFilter)
+    private var stillCapture: StillCapture? = null
     private var photoTimeout: Runnable? = null
     private var extensionSession: CameraExtensionSession? = null
     private var highSpeed: CameraConstrainedHighSpeedCaptureSession? = null
@@ -117,6 +118,7 @@ internal class CameraSession(
     var focusPeaking by mutableStateOf(false)
     var zebra by mutableStateOf(false)
     var zebraThreshold by mutableIntStateOf(95)
+    var photoFilter by mutableStateOf(PhotoFilter.ORIGINAL)
     private class FocusAttempt(var startFrame: Long? = null)
 
     private var focusAttempt: FocusAttempt? = null
@@ -178,7 +180,7 @@ internal class CameraSession(
         report(text)
     }
 
-    private fun processPanoramaFrame(frame: PanoramaFrame, orientation: Int) {
+    private fun processPanoramaFrame(frame: PanoramaFrame, orientation: Int, filter: PhotoFilter) {
         val current = lens ?: return
         val focal = current.characteristics[CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.firstOrNull()
         val sensor = current.characteristics[CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE]
@@ -186,7 +188,7 @@ internal class CameraSession(
         val focalRatio = if (focal != null && frameWidth != null && frameWidth > 0f) {
             (focal * current.initialZoom / frameWidth).coerceIn(0.45f, 2.5f)
         } else 0.95f
-        panoramaProcessor.add(frame, orientation, focalRatio)
+        panoramaProcessor.add(frame, orientation, focalRatio, filter)
     }
 
     val hasFlash: Boolean get() = lens?.characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -716,7 +718,7 @@ internal class CameraSession(
     }
 
     private fun beginPhoto(orientation: Int) {
-        photoOrientation = orientation
+        stillCapture = StillCapture(orientation, aspect, photoFilter)
         state = CameraState.TAKING_PHOTO
         val token = generation
         val timeout = Runnable {
@@ -731,7 +733,7 @@ internal class CameraSession(
     }
 
     private fun clearPhoto() {
-        photoOrientation = null
+        stillCapture = null
         photoTimeout?.let(handler::removeCallbacks)
         photoTimeout = null
     }
@@ -1338,18 +1340,19 @@ internal class CameraSession(
             val buffer = image.planes.first().buffer
             ByteArray(buffer.remaining()).also(buffer::get)
         } ?: return
-        val orientation = photoOrientation ?: return
+        val (orientation, selectedAspect, selectedFilter) = stillCapture ?: return
         clearPhoto()
         if (state == CameraState.TAKING_PHOTO) state = CameraState.READY
         if (mode == CaptureMode.PANORAMA) {
-            panorama.add(jpeg)
+            panorama.add(jpeg, selectedFilter)
             return
         }
-        val selectedAspect = aspect
         if (mode == CaptureMode.PHOTO) {
             regularPhotos.savingStarted()
             photoIo.execute {
-                val result = runCatching { store.savePhoto(cropPhoto(jpeg, selectedAspect), orientation) }
+                val result = runCatching {
+                    store.savePhoto(processPhotoJpeg(jpeg, selectedAspect, selectedFilter), orientation)
+                }
                 handler.post {
                     regularPhotos.savingFinished()
                     result.onSuccess(::didSave).onFailure { report("Couldn’t save the photo.", it) }
@@ -1361,9 +1364,12 @@ internal class CameraSession(
         val blurPortrait = mode == CaptureMode.PORTRAIT && extensionSession == null
         io.execute {
             runCatching {
-                val framed = cropPhoto(jpeg, selectedAspect)
+                val framed = processPhotoJpeg(jpeg, selectedAspect, if (blurPortrait) PhotoFilter.ORIGINAL else selectedFilter)
                 val portrait = if (blurPortrait) runCatching { softwarePortrait.render(framed, orientation) } else null
-                val saved = store.savePhoto(portrait?.getOrNull() ?: framed, orientation)
+                val finished = if (blurPortrait) {
+                    processPhotoJpeg(portrait?.getOrNull() ?: framed, filter = selectedFilter)
+                } else framed
+                val saved = store.savePhoto(finished, orientation)
                 handler.post {
                     didSave(saved)
                     if (portrait != null && portrait.getOrNull() == null) {

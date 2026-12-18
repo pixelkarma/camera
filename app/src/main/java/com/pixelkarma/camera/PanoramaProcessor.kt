@@ -27,8 +27,8 @@ internal class PanoramaProcessor(
         var failure: Throwable? = null
     }
 
-    fun add(frame: PanoramaFrame, orientation: Int, focalRatio: Float) {
-        val job = sweep ?: Sweep(PanoramaStitcher(orientation, focalRatio)).also { sweep = it }
+    fun add(frame: PanoramaFrame, orientation: Int, focalRatio: Float, filter: PhotoFilter) {
+        val job = sweep ?: Sweep(PanoramaStitcher(orientation, focalRatio, filter)).also { sweep = it }
         worker.execute {
             if (job.cancelled || job.failure != null) return@execute
             runCatching {

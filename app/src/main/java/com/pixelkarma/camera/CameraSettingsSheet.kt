@@ -47,7 +47,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 private enum class SettingsTab(val title: String) {
-    PHOTO("Photo"), VIDEO("Video"), VIEWFINDER("Viewfinder")
+    PHOTO("Photo"), VIDEO("Video"), VIEWFINDER("Viewfinder"), FILTERS("Filters")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -151,6 +151,7 @@ internal fun SettingsControl(
                             onClick = withCameraTick { expanded = false; camera.focusCenter() },
                         ) { Text("Focus center") }
                     }
+                    SettingsTab.FILTERS -> PhotoFilterGrid(camera)
                 }
             }
         }
