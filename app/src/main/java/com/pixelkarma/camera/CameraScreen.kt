@@ -99,6 +99,8 @@ private val Control = Color(0xE622222B)
 private val Accent = Color(0xFFBFC5FF)
 private val OnAccent = Color(0xFF242A5F)
 private val RecordingRed = Color(0xFFFF646C)
+private val SlowMotionYellow = Color(0xFFFFC400)
+private val TimeLapsePurple = Color(0xFFC044FF)
 
 @Composable
 internal fun PkCameraTheme(content: @Composable () -> Unit) {
@@ -196,7 +198,8 @@ internal fun CameraScreen(
             val processingPhoto = takingPhoto &&
                 (camera.mode.extension != null || camera.mode == CaptureMode.PANORAMA && !camera.panoramaActive)
             if (camera.mode == CaptureMode.PANORAMA && (camera.panoramaActive || ready)) {
-                PanoramaSweepGuide(camera.panoramaGuide ?: PanoramaGuide(), Modifier.align(Alignment.Center))
+                PanoramaSweepGuide(camera.panoramaGuide ?: PanoramaGuide(), camera.panoramaFinishing,
+                    Modifier.align(Alignment.Center))
             }
             if (camera.state == CameraState.LOADING || camera.state == CameraState.STARTING_VIDEO || processingPhoto) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center).size(32.dp), strokeWidth = 3.dp)
@@ -230,10 +233,11 @@ internal fun CameraScreen(
                     Box(Modifier.align(Alignment.TopCenter)) {
                         Shutter(
                             mode = camera.mode,
-                            enabled = ready || recording || camera.panoramaActive,
+                            enabled = ready || recording || camera.canQueuePhoto ||
+                                (camera.panoramaActive && !camera.panoramaFinishing),
                             keepAppearance = showPhotoControls,
                             recording = recording,
-                            cancelPanorama = camera.panoramaActive,
+                            finishPanorama = camera.panoramaActive,
                             timerSeconds = camera.timer,
                             rotation = rotation,
                             onTap = {
@@ -337,7 +341,7 @@ private fun ControlMenuItem(
 }
 
 @Composable
-private fun PanoramaSweepGuide(guide: PanoramaGuide, modifier: Modifier = Modifier) {
+private fun PanoramaSweepGuide(guide: PanoramaGuide, finishing: Boolean, modifier: Modifier = Modifier) {
     val color = if (guide.aligned) Accent else Color(0xFFFFC66D)
     Column(
         modifier.fillMaxWidth(0.86f).clip(RoundedCornerShape(18.dp))
@@ -375,7 +379,9 @@ private fun PanoramaSweepGuide(guide: PanoramaGuide, modifier: Modifier = Modifi
             }, color)
         }
         if (guide.captured > 0) {
-            Text("${guide.captured} / $PANORAMA_FRAME_COUNT frames",
+            val degrees = (guide.progress * PANORAMA_MAX_SWEEP).roundToInt()
+            val status = if (finishing) "Saving $degrees°" else "$degrees° / $PANORAMA_MAX_SWEEP° · Tap shutter to save"
+            Text(status,
                 style = MaterialTheme.typography.labelMedium, color = Color.White)
         }
     }
@@ -491,7 +497,7 @@ private fun Shutter(
     enabled: Boolean,
     keepAppearance: Boolean,
     recording: Boolean,
-    cancelPanorama: Boolean,
+    finishPanorama: Boolean,
     timerSeconds: Int,
     rotation: Float,
     onTap: () -> Unit,
@@ -500,14 +506,18 @@ private fun Shutter(
 ) {
     val label = when {
         recording -> "Stop recording"
-        cancelPanorama -> "Cancel panorama"
+        finishPanorama -> "Finish panorama"
         mode.video -> "Start recording"
         else -> "Take photo"
     }
-    val showTimer = timerSeconds > 0 && !recording && !cancelPanorama
+    val showTimer = timerSeconds > 0 && !recording && !finishPanorama
     val description = if (showTimer) "$label, $timerSeconds-second timer" else label
     val ring by animateColorAsState(
-        if (recording || mode.video) RecordingRed else Color.White,
+        when (mode) {
+            CaptureMode.SLOW_MO -> SlowMotionYellow
+            CaptureMode.TIME_LAPSE -> TimeLapsePurple
+            else -> if (recording || mode.video) RecordingRed else Color.White
+        },
         label = "Shutter ring",
     )
     val center = if (recording) RecordingRed else Color.White
@@ -529,10 +539,10 @@ private fun Shutter(
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.size(if (recording || cancelPanorama) 28.dp else if (compact) 48.dp else 60.dp)
+            Modifier.size(if (recording || finishPanorama) 28.dp else if (compact) 48.dp else 60.dp)
                 .background(
                     center.copy(alpha = opacity),
-                    if (recording || cancelPanorama) RoundedCornerShape(6.dp) else CircleShape,
+                    if (recording || finishPanorama) RoundedCornerShape(6.dp) else CircleShape,
                 ),
         )
         if (showTimer) {

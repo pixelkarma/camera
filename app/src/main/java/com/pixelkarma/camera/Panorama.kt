@@ -29,6 +29,7 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.tan
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal data class PanoramaFrame(val jpeg: ByteArray, val heading: Float)
 
@@ -41,7 +42,38 @@ internal data class PanoramaGuide(
     val prompt: String = "Tap the shutter to start",
 )
 
-internal const val PANORAMA_FRAME_COUNT = 5
+internal const val PANORAMA_MAX_SWEEP = 180
+private const val PANORAMA_FRAME_SPACING = 15
+internal const val PANORAMA_FRAME_COUNT = PANORAMA_MAX_SWEEP / PANORAMA_FRAME_SPACING + 1
+
+internal class PanoramaHeading {
+    private var previous: Float? = null
+    var degrees = 0f
+        private set
+
+    fun update(heading: Float): Float {
+        val change = previous?.let { panoramaAngleDifference(heading, it) } ?: 0f
+        previous = heading
+        degrees += change
+        return change
+    }
+
+    fun center() { degrees = 0f }
+
+    fun reset() {
+        previous = null
+        center()
+    }
+}
+
+internal enum class PanoramaStep { WAIT, CAPTURE, FINISH }
+
+internal fun panoramaStep(sweep: Float, sinceFrame: Float): PanoramaStep = when {
+    sinceFrame !in 0f..25f -> PanoramaStep.WAIT
+    sweep >= PANORAMA_MAX_SWEEP && sinceFrame < 8f -> PanoramaStep.FINISH
+    sweep >= PANORAMA_MAX_SWEEP || sinceFrame >= PANORAMA_FRAME_SPACING -> PanoramaStep.CAPTURE
+    else -> PanoramaStep.WAIT
+}
 
 internal class Panorama(
     context: Context,
@@ -59,20 +91,26 @@ internal class Panorama(
     private val frames = ArrayList<PanoramaFrame>(PANORAMA_FRAME_COUNT)
     private var waiting = false
     private var direction = 0
-    private var startHeading = 0f
+    private val headingTracker = PanoramaHeading()
     private var startPitch = 0f
     private var shotHeading = 0f
-    private var lastHeading = 0f
+    private var lastShotEndsSweep = false
     private var lastTimestamp = 0L
     private var sweepStarted = 0L
     private var speed = 0f
     private val timeout = Runnable {
-        cancel()
-        failed("Panorama timed out. Sweep slowly and keep the arrow on the line.")
+        if (frames.isEmpty() && !waiting) {
+            cancel()
+            failed("Panorama timed out. Sweep slowly and keep the arrow on the line.")
+        } else {
+            finish()
+        }
     }
 
     val available: Boolean get() = sensor != null
     var active by mutableStateOf(false)
+        private set
+    var finishing by mutableStateOf(false)
         private set
     var guide by mutableStateOf<PanoramaGuide?>(null)
         private set
@@ -89,7 +127,7 @@ internal class Panorama(
             return
         }
         onActiveChange()
-        handler.postDelayed(timeout, 40_000)
+        handler.postDelayed(timeout, 90_000)
     }
 
     fun cancel() {
@@ -98,8 +136,11 @@ internal class Panorama(
         handler.removeCallbacks(timeout)
         active = false
         waiting = false
+        finishing = false
+        lastShotEndsSweep = false
         guide = null
         direction = 0
+        headingTracker.reset()
         lastTimestamp = 0L
         sweepStarted = 0L
         speed = 0f
@@ -107,34 +148,52 @@ internal class Panorama(
         onActiveChange()
     }
 
+    fun finish() {
+        if (!active || finishing) return
+        if (waiting) {
+            finishing = true
+            guide = guide?.copy(prompt = "Finishing panorama")
+        } else finishSweep()
+    }
+
+    fun frameFailed() {
+        if (!active) return
+        if (frames.isEmpty()) {
+            cancel()
+            failed("Couldn’t capture the first panorama frame.")
+        } else finishSweep()
+    }
+
     fun add(jpeg: ByteArray) {
         if (!active || !waiting) return
         frames += PanoramaFrame(jpeg, shotHeading)
         waiting = false
-        if (frames.size == PANORAMA_FRAME_COUNT) {
-            val images = frames.toList()
-            val reverse = direction < 0
-            val degrees = orientation
-            cancel()
-            complete(images, degrees, reverse)
-        }
+        if (finishing || lastShotEndsSweep || frames.size >= PANORAMA_FRAME_COUNT) finishSweep()
+    }
+
+    private fun finishSweep() {
+        val images = frames.toList()
+        val reverse = direction < 0
+        val degrees = orientation
+        cancel()
+        if (images.isNotEmpty()) complete(images, degrees, reverse)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (!active) return
+        if (!active || finishing) return
         SensorManager.getRotationMatrixFromVector(matrix, event.values)
         val time = event.timestamp
         val heading = Math.toDegrees(atan2(-matrix[2], -matrix[5]).toDouble()).toFloat()
         val pitch = Math.toDegrees(asin((-matrix[8]).coerceIn(-1f, 1f)).toDouble()).toFloat()
         val roll = Math.toDegrees(atan2(matrix[6], matrix[7]).toDouble()).toFloat()
+        val change = headingTracker.update(heading)
         if (lastTimestamp != 0L) {
             val seconds = (time - lastTimestamp) / 1_000_000_000f
             if (seconds > 0f) {
-                val instant = abs(panoramaAngleDifference(heading, lastHeading)) / seconds
+                val instant = abs(change) / seconds
                 speed = speed * 0.75f + instant * 0.25f
             }
         }
-        lastHeading = heading
         lastTimestamp = time
 
         val upright = abs(pitch) < 38f && abs(roll) < 12f
@@ -144,21 +203,22 @@ internal class Panorama(
             guide = PanoramaGuide(aligned = upright, prompt = if (still) "Hold still for the first frame"
                 else "Hold the phone upright and still")
             if (still && time - sweepStarted >= 250_000_000L) {
-                startHeading = heading
+                headingTracker.center()
                 startPitch = pitch
                 orientation = orientationAtStart()
-                captureAt(heading)
+                captureAt(0f)
             }
             return
         }
 
-        val delta = panoramaAngleDifference(heading, startHeading)
+        val delta = headingTracker.degrees
         if (direction == 0 && abs(delta) >= 4f && frames.isNotEmpty()) direction = if (delta < 0) -1 else 1
         val elevation = pitch - startPitch
         val aligned = upright && abs(elevation) <= 4f
-        val previousHeading = frames.lastOrNull()?.heading ?: startHeading
-        val step = panoramaAngleDifference(heading, previousHeading) * direction
+        val previousHeading = frames.lastOrNull()?.heading ?: 0f
+        val step = (delta - previousHeading) * direction
         val pathDirection = if (direction == 0) 1 else direction
+        val sweep = delta * pathDirection
         val prompt = when {
             !upright -> "Hold the phone upright"
             !aligned -> if (elevation > 0) "Lower the arrow to the line" else "Raise the arrow to the line"
@@ -170,15 +230,22 @@ internal class Panorama(
             else -> if (direction < 0) "Sweep slowly left" else "Sweep slowly right"
         }
         guide = PanoramaGuide(
-            progress = (delta * pathDirection / (15f * (PANORAMA_FRAME_COUNT - 1))).coerceIn(0f, 1f),
+            progress = (sweep / PANORAMA_MAX_SWEEP).coerceIn(0f, 1f),
             elevation = (-elevation / 12f).coerceIn(-1f, 1f),
             direction = pathDirection,
             aligned = aligned,
             captured = frames.size,
             prompt = prompt,
         )
-        if (!waiting && aligned && direction != 0 && speed <= 28f && step in 15f..25f) {
-            captureAt(heading)
+        if (!waiting && aligned && direction != 0) {
+            when (panoramaStep(sweep, step)) {
+                PanoramaStep.CAPTURE -> if (speed <= 28f) {
+                    lastShotEndsSweep = sweep >= PANORAMA_MAX_SWEEP
+                    captureAt(delta)
+                }
+                PanoramaStep.FINISH -> finishSweep()
+                PanoramaStep.WAIT -> Unit
+            }
         }
     }
 
@@ -200,7 +267,10 @@ internal fun stitchPanorama(
     reverse: Boolean,
     focalToFrameWidth: Float,
 ): ByteArray {
-    require(frames.size == PANORAMA_FRAME_COUNT)
+    require(frames.size in 1..PANORAMA_FRAME_COUNT)
+    if (frames.size == 1) return frames.single().jpeg
+    // Keep memory bounded as a longer sweep retains more projected frames.
+    val maximumEdge = (1800f * sqrt(minOf(1f, 6f / frames.size))).roundToInt()
     val ordered = if (reverse) frames.asReversed() else frames
     val bitmaps = ArrayList<Bitmap>(ordered.size)
     var projectedFocal = 0f
@@ -209,8 +279,9 @@ internal fun stitchPanorama(
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
             val options = BitmapFactory.Options().apply {
-                while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize.coerceAtLeast(1) > 1800) {
-                    inSampleSize = inSampleSize.coerceAtLeast(1) * 2
+                inSampleSize = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > maximumEdge * 1.4f) {
+                    inSampleSize *= 2
                 }
             }
             val bitmap = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, options))
@@ -222,16 +293,25 @@ internal fun stitchPanorama(
                 throw error
             }
             if (rotated !== bitmap) bitmap.recycle()
-            try {
-                projectedFocal = rotated.width * focalToFrameWidth
-                bitmaps += projectCylinder(rotated, projectedFocal)
-            } finally {
+            val scale = minOf(1f, maximumEdge.toFloat() / maxOf(rotated.width, rotated.height))
+            val bounded = try {
+                if (scale < 1f) rotated.scale((rotated.width * scale).roundToInt(), (rotated.height * scale).roundToInt())
+                else rotated
+            } catch (error: Exception) {
                 rotated.recycle()
+                throw error
+            }
+            if (bounded !== rotated) rotated.recycle()
+            try {
+                projectedFocal = bounded.width * focalToFrameWidth
+                bitmaps += projectCylinder(bounded, projectedFocal)
+            } finally {
+                bounded.recycle()
             }
         }
         val positions = mutableListOf(0 to 0)
         for (i in 1 until bitmaps.size) {
-            val degrees = abs(panoramaAngleDifference(ordered[i].heading, ordered[i - 1].heading))
+            val degrees = abs(ordered[i].heading - ordered[i - 1].heading)
             val expectedShift = Math.toRadians(degrees.toDouble()).toFloat() * projectedFocal
             val (x, y) = alignFrames(bitmaps[i - 1], bitmaps[i], expectedShift)
             val (previousX, previousY) = positions.last()
@@ -240,10 +320,20 @@ internal fun stitchPanorama(
         val top = positions.maxOf { it.second }
         val bottom = positions.indices.minOf { positions[it].second + bitmaps[it].height }
         require(bottom > top)
-        val result = createBitmap(positions.last().first + bitmaps.last().width, bottom - top,
+        val width = positions.last().first + bitmaps.last().width
+        val height = bottom - top
+        val rotated = orientation % 180 != 0
+        val result = createBitmap(if (rotated) height else width, if (rotated) width else height,
             Bitmap.Config.ARGB_8888)
         try {
+            // Draw directly into sensor orientation to avoid holding two full panoramas in memory.
             val canvas = Canvas(result)
+            when (orientation) {
+                90 -> canvas.translate(0f, width.toFloat())
+                180 -> canvas.translate(width.toFloat(), height.toFloat())
+                270 -> canvas.translate(height.toFloat(), 0f)
+            }
+            canvas.rotate(-orientation.toFloat())
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             bitmaps.forEachIndexed { index, frame ->
                 val (x, y) = positions[index]
@@ -253,26 +343,19 @@ internal fun stitchPanorama(
                     val overlap = positions[index - 1].first + bitmaps[index - 1].width - x
                     val seam = overlap * 0.30f
                     val blend = maxOf(12f, overlap * 0.40f)
-                    val layer = canvas.saveLayer(x.toFloat(), 0f, (x + frame.width).toFloat(), result.height.toFloat(), null)
+                    val layer = canvas.saveLayer(x.toFloat(), 0f, (x + frame.width).toFloat(), height.toFloat(), null)
                     canvas.drawBitmap(frame, x.toFloat(), (y - top).toFloat(), paint)
                     val mask = Paint().apply {
                         shader = LinearGradient(x + seam, 0f, x + seam + blend, 0f, 0, -1, Shader.TileMode.CLAMP)
                         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
                     }
-                    canvas.drawRect(x.toFloat(), 0f, (x + frame.width).toFloat(), result.height.toFloat(), mask)
+                    canvas.drawRect(x.toFloat(), 0f, (x + frame.width).toFloat(), height.toFloat(), mask)
                     canvas.restoreToCount(layer)
                 }
             }
-            // Stitch upright frames, then encode in sensor orientation like a regular photo.
-            val encoded = Bitmap.createBitmap(result, 0, 0, result.width, result.height,
-                Matrix().apply { setRotate(-orientation.toFloat()) }, true)
-            try {
-                return ByteArrayOutputStream().also {
-                    check(encoded.compress(Bitmap.CompressFormat.JPEG, 93, it))
-                }.toByteArray()
-            } finally {
-                if (encoded !== result) encoded.recycle()
-            }
+            return ByteArrayOutputStream().also {
+                check(result.compress(Bitmap.CompressFormat.JPEG, 93, it))
+            }.toByteArray()
         } finally {
             result.recycle()
         }

@@ -76,6 +76,8 @@ internal class CameraSession(
     private val manager = activity.getSystemService(CameraManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val photoIo = Executors.newFixedThreadPool(2)
+    private val regularPhotos = RegularPhotoBacklog()
     private val cameraWorker = Executors.newSingleThreadExecutor()
     private val softwarePortrait = SoftwarePortrait(activity.assets)
     private val shutterSound = lazy { MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) } }
@@ -142,13 +144,15 @@ internal class CameraSession(
     var shutterPulse by mutableIntStateOf(0)
         private set
 
-    private val panorama = Panorama(activity, handler, ::capturePhoto, ::captureOrientation,
+    private val panorama = Panorama(activity, handler, { capturePhoto() }, ::captureOrientation,
         ::savePanorama,
         ::refreshRepeating,
         ::reportPanoramaFailure,
     )
     val panoramaGuide: PanoramaGuide? get() = panorama.guide
     val panoramaActive: Boolean get() = panorama.active
+    val panoramaFinishing: Boolean get() = panorama.finishing
+    val canQueuePhoto: Boolean get() = mode == CaptureMode.PHOTO && timer == 0 && state == CameraState.TAKING_PHOTO
     val focusAvailable: Boolean get() = nativeExtension == null && !panorama.active && highSpeed == null
     val zoomAvailable: Boolean get() = nativeExtension == null && mode != CaptureMode.PANORAMA && highSpeed == null
     val previewAspect: Float get() = when {
@@ -299,6 +303,7 @@ internal class CameraSession(
         cameraWorker.execute {
             io.execute { softwarePortrait.close() }
             io.shutdown()
+            photoIo.shutdown()
         }
         cameraWorker.shutdown()
     }
@@ -380,6 +385,7 @@ internal class CameraSession(
     fun chooseTimer(seconds: Int) {
         if (seconds !in listOf(0, 3, 10) || seconds == timer) return
         cancelCountdown()
+        regularPhotos.clearWaiting()
         timer = seconds
     }
 
@@ -630,7 +636,13 @@ internal class CameraSession(
 
     fun takePhoto() {
         if (mode == CaptureMode.PANORAMA && panorama.active) {
-            panorama.cancel()
+            panorama.finish()
+            return
+        }
+        if (mode == CaptureMode.PHOTO && timer == 0 && (state == CameraState.READY || canQueuePhoto)) {
+            if (regularPhotos.offer(captureOrientation(), capturing = state == CameraState.TAKING_PHOTO)) {
+                takeNextQueuedPhoto()
+            } else report("Finishing recent photos. Try again in a moment.")
             return
         }
         if (state != CameraState.READY || mode.video) return
@@ -662,8 +674,17 @@ internal class CameraSession(
         handler.postDelayed(tick, 1_000)
     }
 
-    private fun capturePhoto() {
+    private fun takeNextQueuedPhoto() {
+        if (mode != CaptureMode.PHOTO || timer != 0 || state != CameraState.READY) return
+        regularPhotos.next()?.let(::capturePhoto)
+    }
+
+    private fun capturePhoto(orientation: Int = captureOrientation()) {
         if (state != CameraState.READY || mode.video) return
+        if (mode == CaptureMode.PHOTO && !regularPhotos.canCapture()) {
+            report("Finishing recent photos. Try again in a moment.")
+            return
+        }
         if (Build.VERSION.SDK_INT >= 31 && extensionSession != null) {
             captureExtensionPhoto()
             return
@@ -672,7 +693,7 @@ internal class CameraSession(
         val captureSession = session ?: return
         val output = reader ?: return
         val current = lens ?: return
-        beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else captureOrientation())
+        beginPhoto(if (mode == CaptureMode.PANORAMA) panorama.orientation else orientation)
         val capture = {
             if (hasFlash && flash != PhotoFlash.OFF && mode != CaptureMode.PANORAMA &&
                 current.characteristics[CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES]?.contains(flashAeMode()) == true
@@ -695,7 +716,7 @@ internal class CameraSession(
         val token = generation
         val timeout = Runnable {
             if (generation == token && state == CameraState.TAKING_PHOTO) {
-                panorama.cancel()
+                if (mode == CaptureMode.PANORAMA) panorama.frameFailed()
                 configurePreview()
                 report("The camera didn’t finish taking the photo.")
             }
@@ -840,6 +861,7 @@ internal class CameraSession(
     }
 
     private fun submitPhoto(device: CameraDevice, current: Lens, captureSession: CameraCaptureSession, output: ImageReader) {
+        val attempt = photoTimeout ?: return
         try {
             val request = captureBuilder(device, current, CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(output.surface)
@@ -856,7 +878,7 @@ internal class CameraSession(
                 override fun onCaptureStarted(
                     session: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long,
                 ) {
-                    if (session == this@CameraSession.session &&
+                    if (session == this@CameraSession.session && photoTimeout === attempt &&
                         (mode != CaptureMode.PANORAMA || panoramaGuide?.captured == 0)
                     ) playShutterFeedback()
                 }
@@ -866,24 +888,27 @@ internal class CameraSession(
                     request: CaptureRequest,
                     failure: CaptureFailure,
                 ) {
-                    if (!failure.wasImageCaptured()) photoFailed(session)
+                    if (!failure.wasImageCaptured()) photoFailed(session, attempt)
                 }
 
                 override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) =
-                    photoFailed(session)
+                    photoFailed(session, attempt)
 
                 override fun onCaptureBufferLost(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
                     target: Surface,
                     frameNumber: Long,
-                ) = photoFailed(session)
+                ) = photoFailed(session, attempt)
             }, handler)
         } catch (error: Exception) {
             clearPhoto()
             state = CameraState.READY
-            if (mode == CaptureMode.PANORAMA) panorama.cancel()
-            report("Couldn’t take the photo.", error)
+            if (mode == CaptureMode.PANORAMA) panorama.frameFailed()
+            else {
+                report("Couldn’t take the photo.", error)
+                takeNextQueuedPhoto()
+            }
         }
     }
 
@@ -897,12 +922,15 @@ internal class CameraSession(
             .onFailure { Log.w(TAG, "Could not play shutter sound", it) }
     }
 
-    private fun photoFailed(captureSession: CameraCaptureSession) {
-        if (captureSession != session || state != CameraState.TAKING_PHOTO) return
+    private fun photoFailed(captureSession: CameraCaptureSession, attempt: Runnable) {
+        if (captureSession != session || photoTimeout !== attempt || state != CameraState.TAKING_PHOTO) return
         clearPhoto()
         state = CameraState.READY
-        if (mode == CaptureMode.PANORAMA) panorama.cancel()
-        report("Couldn’t take the photo.")
+        if (mode == CaptureMode.PANORAMA) panorama.frameFailed()
+        else {
+            report("Couldn’t take the photo.")
+            takeNextQueuedPhoto()
+        }
     }
 
     fun startVideo(withAudio: Boolean) {
@@ -1111,9 +1139,13 @@ internal class CameraSession(
             val extraOutputs: List<Surface>
             val targetSize: Size
             if (!mode.video) {
-                val jpeg = requireNotNull(map.getOutputSizes(ImageFormat.JPEG)
-                    .filter { mode != CaptureMode.PANORAMA || it.width <= 4096 }
-                    .maxByOrNull(Size::area))
+                val sizes = map.getOutputSizes(ImageFormat.JPEG).orEmpty()
+                val jpeg = when (mode) {
+                    CaptureMode.PANORAMA -> sizes.filter { it.width <= 4096 }.maxByOrNull(Size::area)
+                        ?: requireNotNull(sizes.minByOrNull(Size::area))
+                    CaptureMode.PHOTO -> preferredStillSize(sizes, aspect)
+                    else -> requireNotNull(sizes.maxByOrNull(Size::area))
+                }
                 val output = ImageReader.newInstance(jpeg.width, jpeg.height, ImageFormat.JPEG, 2)
                 reader = output
                 output.setOnImageAvailableListener(::onImage, handler)
@@ -1309,6 +1341,18 @@ internal class CameraSession(
             return
         }
         val selectedAspect = aspect
+        if (mode == CaptureMode.PHOTO) {
+            regularPhotos.savingStarted()
+            photoIo.execute {
+                val result = runCatching { store.savePhoto(cropPhoto(jpeg, selectedAspect), orientation) }
+                handler.post {
+                    regularPhotos.savingFinished()
+                    result.onSuccess(::didSave).onFailure { report("Couldn’t save the photo.", it) }
+                }
+            }
+            takeNextQueuedPhoto()
+            return
+        }
         val blurPortrait = mode == CaptureMode.PORTRAIT && extensionSession == null
         io.execute {
             runCatching {
@@ -1397,6 +1441,7 @@ internal class CameraSession(
 
     private fun detachStreams(): (() -> Unit)? {
         generation++
+        regularPhotos.clearWaiting()
         clearFocusAttempt()
         waitForFocus = null
         activePhysicalId = null

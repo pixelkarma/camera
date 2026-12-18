@@ -61,6 +61,17 @@ internal fun Lens.slowMotionProfile(): VideoProfile? {
         .firstOrNull()
 }
 
+internal fun preferredStillSize(sizes: Array<out Size>, aspect: PhotoAspect): Size {
+    fun area(size: Size) = size.width.toLong() * size.height
+    val largest = requireNotNull(sizes.maxByOrNull(::area))
+    val matching = sizes.filter { abs(it.width.toFloat() / it.height - aspect.ratio) < 0.005f }
+        .maxByOrNull(::area) ?: return largest
+    val croppedArea = minOf(largest.width.toFloat(), largest.height * aspect.ratio) *
+        minOf(largest.height.toFloat(), largest.width / aspect.ratio)
+    // Prefer the camera's JPEG at this ratio if it preserves nearly all the pixels of a software crop.
+    return if (area(matching) >= croppedArea * 0.95f) matching else largest
+}
+
 @Suppress("DEPRECATION")
 internal fun cropPhoto(jpeg: ByteArray, aspect: PhotoAspect): ByteArray {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

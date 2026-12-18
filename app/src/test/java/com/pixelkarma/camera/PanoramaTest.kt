@@ -29,6 +29,26 @@ class PanoramaTest {
     }
 
     @Test
+    fun tracksASweepAcrossHalfATurnInEitherDirection() {
+        val right = PanoramaHeading()
+        listOf(155f, 175f, -165f, -115f, -65f, -25f, -20f).forEach { right.update(it) }
+        assertEquals(185f, right.degrees, 0f)
+
+        val left = PanoramaHeading()
+        listOf(-155f, -175f, 165f, 115f, 65f, 25f, 20f).forEach { left.update(it) }
+        assertEquals(-185f, left.degrees, 0f)
+    }
+
+    @Test
+    fun stopsAtTheSweepLimitOrTakesOneLastUsefulFrame() {
+        assertEquals(PanoramaStep.WAIT, panoramaStep(170f, 10f))
+        assertEquals(PanoramaStep.CAPTURE, panoramaStep(175f, 15f))
+        assertEquals(PanoramaStep.CAPTURE, panoramaStep(180f, 10f))
+        assertEquals(PanoramaStep.FINISH, panoramaStep(181f, 5f))
+        assertEquals(PanoramaStep.WAIT, panoramaStep(181f, 27f))
+    }
+
+    @Test
     fun rejectsBlankFrames() {
         val width = 112
         val height = 84
