@@ -356,7 +356,7 @@ internal class CameraSession(
 
     fun dismissMessage() { message = null }
 
-    fun selectLens(next: Lens) {
+    fun selectLens(next: Lens, requestedZoom: Float = next.initialZoom) {
         if (state != CameraState.READY && state != CameraState.ERROR) return
         cancelCountdown()
         panorama.cancel()
@@ -369,15 +369,20 @@ internal class CameraSession(
             refreshCapabilities(next)
         }
         if (mode !in supportedModes) mode = CaptureMode.PHOTO
-        if (state == CameraState.READY && next.deviceId == current?.deviceId &&
-            next.physicalId == current.physicalId && mode == previousMode && nativeExtension == null && extensionSession == null &&
-            (!mode.video || previousProfile == videoProfile) &&
-            ((rawReader != null) == (rawAvailable && photoOutput.includesDng))
-        ) {
-            zoom = next.initialZoom
-            refreshRepeating()
+        val sameCamera = state == CameraState.READY && next.deviceId == current?.deviceId &&
+            next.physicalId == current.physicalId
+        zoom = requestedZoom.coerceIn(next.minZoom, next.maxZoom)
+        if (sameCamera) {
+            val needsRaw = rawAvailable && photoOutput.includesDng
+            if (mode == previousMode && nativeExtension == null && extensionSession == null &&
+                (!mode.video || previousProfile == videoProfile) && ((rawReader != null) == needsRaw)
+            ) {
+                zoom = zoom.coerceAtLeast(minimumZoom(next))
+                refreshRepeating()
+            } else {
+                configurePreview()
+            }
         } else {
-            zoom = next.initialZoom
             reopen()
         }
     }
@@ -393,15 +398,24 @@ internal class CameraSession(
         if (camera == null) reopen() else configurePreview()
     }
 
-    fun zoomPresets(): List<Float> {
+    fun zoomPresets(): List<ZoomChoice> {
         val current = lens ?: return emptyList()
+        if (!current.front && state != CameraState.RECORDING && state != CameraState.STARTING_VIDEO) {
+            val choices = rearZoomChoices(lenses)
+            if (choices.size > 1) return choices
+        }
         val minimum = minimumZoom(current)
-        val presets = listOf(minimum, 1f / current.nativeMagnification,
-            2f / current.nativeMagnification)
+        val nativePresets = listOf(1f / current.nativeMagnification, 2f / current.nativeMagnification)
+        val presets = (if (current.front) nativePresets else listOf(minimum) + nativePresets)
             .filter { it in minimum..current.maxZoom }
             .distinct().sorted()
-        return if (presets.size == 1 && current.maxZoom > current.minZoom) presets + current.maxZoom
-            else presets
+        val factors = if (presets.size == 1 && current.maxZoom > minimum) presets + current.maxZoom else presets
+        return factors.map { ZoomChoice(current, it) }
+    }
+
+    fun selectZoomPreset(choice: ZoomChoice) {
+        if (choice.lens == lens) updateZoom(choice.zoom)
+        else selectLens(choice.lens, choice.zoom)
     }
 
     fun updateZoom(requested: Float) {

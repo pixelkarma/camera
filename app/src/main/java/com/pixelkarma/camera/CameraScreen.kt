@@ -708,25 +708,25 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
     val zoom = camera.zoom
     val lens = camera.lens
     val mode = camera.mode
-    var dragZoom by remember(camera, lens, mode, zoom) { mutableStateOf<Float?>(null) }
-    val selectedZoom = dragZoom ?: zoom
-    val active = slots.indices.minBy { abs(slots[it] - selectedZoom) }
-    val magnification = lens?.nativeMagnification ?: 1f
+    val magnification = zoom * (lens?.nativeMagnification ?: 1f)
+    var dragZoom by remember(camera, lens, mode, zoom) { mutableStateOf<ZoomChoice?>(null) }
+    val selectedZoom = dragZoom?.magnification ?: magnification
+    val active = slots.indices.minBy { abs(slots[it].magnification - selectedZoom) }
     val formatter = remember {
         NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }
     }
-    fun display(ratio: Float): String = "${formatter.format(ratio * magnification)}×"
-    fun selectZoom(ratio: Float) {
+    fun display(ratio: Float): String = "${formatter.format(ratio)}×"
+    fun selectZoom(choice: ZoomChoice) {
         dragZoom = null
-        camera.updateZoom(ratio)
+        camera.selectZoomPreset(choice)
     }
-    fun nextPreset(current: Float, direction: Int): Float? {
+    fun nextPreset(current: Float, direction: Int): ZoomChoice? {
         if (camera.state != CameraState.READY && camera.state != CameraState.RECORDING) return null
-        return if (direction > 0) presets.firstOrNull { it > current + 0.015f }
-            else presets.lastOrNull { it < current - 0.015f }
+        return if (direction > 0) presets.firstOrNull { it.magnification > current + 0.015f }
+            else presets.lastOrNull { it.magnification < current - 0.015f }
     }
     fun step(direction: Int): Boolean {
-        val next = nextPreset(camera.zoom, direction) ?: return false
+        val next = nextPreset(magnification, direction) ?: return false
         view.cameraTick()
         selectZoom(next)
         return true
@@ -737,8 +737,8 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
         val onDragEnd: () -> Unit = {
             val target = dragZoom
             dragZoom = null
-            if (target != null && target != zoom && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
-                camera.updateZoom(target)
+            if (target != null && camera.zoom == zoom && camera.lens == lens && camera.mode == mode) {
+                camera.selectZoomPreset(target)
             }
         }
         val onDrag: (PointerInputChange, Float) -> Unit = { change, amount ->
@@ -746,7 +746,7 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
             travel += if (compact) amount else -amount
             while (abs(travel) >= threshold) {
                 val direction = if (travel > 0) 1 else -1
-                nextPreset(dragZoom ?: zoom, direction)?.let { next ->
+                nextPreset(dragZoom?.magnification ?: magnification, direction)?.let { next ->
                     view.cameraTick()
                     dragZoom = next
                 }
@@ -788,14 +788,14 @@ private fun ZoomControl(camera: CameraSession, compact: Boolean, rotation: Float
         )
         if (compact) {
             Row {
-                slots.forEachIndexed { index, ratio ->
-                    ZoomPreset(display(ratio), index == active, rotation) { selectZoom(ratio) }
+                slots.forEachIndexed { index, choice ->
+                    ZoomPreset(display(choice.magnification), index == active, rotation) { selectZoom(choice) }
                 }
             }
         } else {
             Column {
-                slots.forEachIndexed { index, ratio ->
-                    ZoomPreset(display(ratio), index == active, rotation) { selectZoom(ratio) }
+                slots.forEachIndexed { index, choice ->
+                    ZoomPreset(display(choice.magnification), index == active, rotation) { selectZoom(choice) }
                 }
             }
         }

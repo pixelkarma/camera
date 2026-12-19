@@ -31,6 +31,24 @@ internal data class Lens(
         ?: 1f
 }
 
+internal data class ZoomChoice(val lens: Lens, val zoom: Float) {
+    val magnification: Float get() = zoom * lens.nativeMagnification
+}
+
+internal fun rearZoomChoices(lenses: List<Lens>): List<ZoomChoice> {
+    val rear = lenses.filterNot { it.front }
+    val normal = rear.firstOrNull() ?: return emptyList()
+    val wide = rear.drop(1).map { ZoomChoice(it, it.initialZoom) }
+        .filter { it.magnification < 0.95f }.minByOrNull { it.magnification }
+    val center = ZoomChoice(normal, (1f / normal.nativeMagnification).coerceIn(normal.minZoom, normal.maxZoom))
+    val longer = if (normal.maxZoom * normal.nativeMagnification >= 2f) normal else {
+        rear.filter { it.nativeMagnification >= 1.15f }.minByOrNull { abs(it.nativeMagnification - 2f) } ?: normal
+    }
+    val longZoom = (2f / longer.nativeMagnification).coerceIn(longer.minZoom, longer.maxZoom)
+    val high = ZoomChoice(longer, longZoom)
+    return listOfNotNull(wide, center, high.takeIf { it.magnification > center.magnification })
+}
+
 internal fun findLenses(manager: CameraManager): List<Lens> {
     val devices = manager.cameraIdList.associateWith(manager::getCameraCharacteristics)
         .filterValues {
