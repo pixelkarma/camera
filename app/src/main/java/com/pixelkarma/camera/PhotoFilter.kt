@@ -24,7 +24,7 @@ internal enum class PhotoFilter(
     VIVID("Vivid", saturation = 340, contrast = 1.14f),
     WES("Wes", 215, 0.88f, 4, tint = RgbOffset(13, 5, -9),
         shadows = RgbOffset(-6, 16, 7), highlights = RgbOffset(7, 4, -18)),
-    WARM("Goldie", 262, 1.02f, tint = RgbOffset(22, 11, -18),
+    WARM("Mexico", 262, 1.02f, tint = RgbOffset(22, 11, -18),
         shadows = RgbOffset(14, 1, -7), highlights = RgbOffset(8, 3, -14)),
     COOL("Blue Hour", 204, 1.11f, 1, tint = RgbOffset(-13, -2, 23),
         shadows = RgbOffset(-8, 2, 27), highlights = RgbOffset(-15, -5, 3)),

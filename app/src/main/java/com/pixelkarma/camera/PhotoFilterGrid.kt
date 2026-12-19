@@ -51,7 +51,6 @@ internal fun PhotoFilterGrid(camera: CameraSession, visible: Boolean, onSelect: 
         }
     }
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Applies to photos", style = MaterialTheme.typography.labelMedium)
         PhotoFilter.entries.chunked(3).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { filter ->
