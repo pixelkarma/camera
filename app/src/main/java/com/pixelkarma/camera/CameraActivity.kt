@@ -2,6 +2,7 @@ package com.pixelkarma.camera
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -201,6 +202,7 @@ class CameraActivity : ComponentActivity() {
     private fun openInAndroidViewer(capture: SavedCapture): Boolean {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(capture.uri, capture.mimeType)
+            capture.rawOriginal?.let { clipData = ClipData.newRawUri("RAW original", it) }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             if (galleryDestination == GalleryDestination.PKGALLERY) setPackage("com.pixelkarma.pkgallery")
         }
